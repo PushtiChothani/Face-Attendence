@@ -359,7 +359,135 @@ async function sendDetentionWarningEmail({
   });
 }
 
+/**
+ * Build the consolidated end-of-day absentee summary email listing all missed lectures for a single day.
+ */
+function buildConsolidatedDailyAbsenteeEmail({
+  studentName,
+  studentId,
+  department,
+  semester,
+  dateLabel,
+  missedLectures = [],
+  attendedCount = 0,
+  totalSessions = 0,
+  overallAttendancePct = 0,
+}) {
+  const safeName = escapeHtml(studentName);
+  const safeId = escapeHtml(studentId);
+  const safeDept = escapeHtml(department || "—");
+  const safeSem = escapeHtml(semester || "—");
+  const safeDate = escapeHtml(dateLabel);
+  const safePct = escapeHtml(overallAttendancePct);
+  const safeAttended = escapeHtml(attendedCount);
+  const safeTotal = escapeHtml(totalSessions);
+  const missedCount = missedLectures.length;
+
+  const subject = `[Daily Attendance Summary] ${studentName} (${studentId}) — ${missedCount} Missed Lecture${missedCount === 1 ? "" : "s"} on ${dateLabel}`;
+
+  const lectureTextLines = missedLectures.map((lec, idx) => {
+    const timeStr = lec.timeLabel ? ` at ${lec.timeLabel}` : "";
+    const roomStr = lec.classroom ? ` (Room ${lec.classroom})` : "";
+    return `${idx + 1}. ${lec.subjectCode}${roomStr}${timeStr}`;
+  });
+
+  const text = [
+    `Dear ${studentName} and Parent/Guardian,`,
+    "",
+    `Below is the consolidated end-of-day attendance summary for ${studentName} (Roll No: ${studentId}, ${department || "—"} Sem ${semester || "—"}) for ${dateLabel}:`,
+    "",
+    `Missed Lectures Today (${missedCount}):`,
+    ...lectureTextLines,
+    "",
+    `Overall Attendance Standing: ${attendedCount} / ${totalSessions} classes attended (${overallAttendancePct}%)`,
+    "",
+    overallAttendancePct < 75
+      ? "NOTE: Overall attendance is currently below the mandatory 75% requirement. Regular attendance is strongly advised."
+      : "Please ensure regular attendance in upcoming classes.",
+    "",
+    "Regards,",
+    "Smart Classroom Attendance System",
+  ].join("\n");
+
+  const lectureRowsHtml = missedLectures
+    .map(
+      (lec) => `
+      <tr>
+        <td style="padding: 9px 12px; border-bottom: 1px solid #e2e8f0; font-weight: 600;">${escapeHtml(lec.subjectCode)}</td>
+        <td style="padding: 9px 12px; border-bottom: 1px solid #e2e8f0;">${escapeHtml(lec.classroom || "—")}</td>
+        <td style="padding: 9px 12px; border-bottom: 1px solid #e2e8f0;">${escapeHtml(lec.timeLabel || "—")}</td>
+        <td style="padding: 9px 12px; border-bottom: 1px solid #e2e8f0; color: #dc2626; font-weight: 700;">ABSENT</td>
+      </tr>`
+    )
+    .join("");
+
+  const html = `
+    <div style="font-family: Arial, Helvetica, sans-serif; max-width: 620px; margin: 0 auto; border: 1px solid #e2e8f0; border-radius: 10px; overflow: hidden; color: #0f172a;">
+      <div style="background: #0f172a; color: #ffffff; padding: 18px 24px;">
+        <div style="font-size: 11px; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; color: #94a3b8;">End-of-Day Attendance Summary</div>
+        <h2 style="margin: 4px 0 0; font-size: 18px;">Daily Absence Digest — ${safeDate}</h2>
+      </div>
+      <div style="padding: 24px; background: #ffffff; line-height: 1.6;">
+        <p style="margin-top: 0;">Dear <strong>${safeName}</strong> and <strong>Parent / Guardian</strong>,</p>
+        <p>This is the consolidated end-of-day attendance report for <strong>${safeName}</strong> (<span style="font-family: monospace;">${safeId}</span> • ${safeDept} Sem ${safeSem}). The following lecture${missedCount === 1 ? "" : "s"} were marked <strong style="color: #dc2626;">ABSENT</strong> today:</p>
+        <table style="width: 100%; border-collapse: collapse; margin: 16px 0; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px;">
+          <thead>
+            <tr style="background: #f1f5f9; text-align: left; font-size: 12px; color: #475569; text-transform: uppercase;">
+              <th style="padding: 9px 12px; border-bottom: 1px solid #e2e8f0;">Subject</th>
+              <th style="padding: 9px 12px; border-bottom: 1px solid #e2e8f0;">Classroom</th>
+              <th style="padding: 9px 12px; border-bottom: 1px solid #e2e8f0;">Time</th>
+              <th style="padding: 9px 12px; border-bottom: 1px solid #e2e8f0;">Status</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${lectureRowsHtml}
+          </tbody>
+        </table>
+        <div style="padding: 12px 16px; border-radius: 8px; background: ${overallAttendancePct < 75 ? "#fef2f2" : "#f8fafc"}; border: 1px solid ${overallAttendancePct < 75 ? "#fecaca" : "#e2e8f0"}; margin-bottom: 14px;">
+          <strong>Overall Attendance Standing:</strong> ${safeAttended} / ${safeTotal} classes attended (<strong style="color: ${overallAttendancePct < 75 ? "#dc2626" : "#16a34a"};">${safePct}%</strong>)
+        </div>
+        <p style="margin-bottom: 0; font-size: 13px; color: #475569;">
+          This consolidated notice is sent at most once per day after college hours. Please contact your department coordinator if any discrepancy requires review.
+        </p>
+      </div>
+      <div style="background: #f1f5f9; padding: 12px 24px; font-size: 12px; color: #64748b;">
+        Automated Multi-Face Classroom Attendance System • End-of-Day Digest
+      </div>
+    </div>
+  `.trim();
+
+  return { subject, text, html };
+}
+
+/**
+ * Send one consolidated daily absentee summary email to a student and parent.
+ */
+async function sendConsolidatedDailyAbsenteeEmail(payload) {
+  const { subject, text, html } = buildConsolidatedDailyAbsenteeEmail(payload);
+  try {
+    return await deliverEmailStrict({
+      studentName: payload.studentName,
+      studentId: payload.studentId,
+      studentEmail: payload.studentEmail,
+      parentEmail: payload.parentEmail,
+      subject,
+      text,
+      html,
+      logLabel: "Daily consolidated absentee digest",
+      requireValidParentEmail: false,
+    });
+  } catch (err) {
+    console.error(`[EmailService] ${err.message}`);
+    return {
+      sent: false,
+      statusCode: err.statusCode || 500,
+      reason: err.message,
+    };
+  }
+}
+
 module.exports = {
   sendAbsenteeAlert,
   sendDetentionWarningEmail,
+  sendConsolidatedDailyAbsenteeEmail,
 };

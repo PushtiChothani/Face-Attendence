@@ -420,98 +420,20 @@ async function endSession(req, res, next) {
     await session.save();
     sessionEmbeddingCache.delete(session._id.toString());
 
-    const pendingAbsentRecords = await Attendance.find({
-      sessionId: session._id,
-      facultyId,
-      status: "ABSENT",
-      absentEmailSent: { $ne: true },
-    });
-
-    let emailsDispatched = 0;
-    const emailErrors = [];
-    if (pendingAbsentRecords.length > 0) {
-      const absentStudentIds = pendingAbsentRecords.map((r) => r.studentId);
-      const students = await Student.find({
-        department: session.department,
-        semester: session.semester,
-        studentId: { $in: absentStudentIds },
-      }).select("studentId studentEmail parentEmail");
-      const studentMap = new Map(students.map((s) => [s.studentId, s]));
-
-      for (const record of pendingAbsentRecords) {
-        const dispatchResult = await dispatchAbsenteeAlertForRecord(
-          record,
-          session,
-          studentMap
-        );
-        if (dispatchResult.sent) {
-          emailsDispatched += 1;
-        } else if (!dispatchResult.skipped) {
-          emailErrors.push({
-            studentId: record.studentId,
-            reason: dispatchResult.reason,
-          });
-        }
-      }
-    }
-
     const roster = await Attendance.find({
       sessionId: session._id,
       facultyId,
     }).sort({ studentId: 1 });
 
-    let detentionWarningsSent = 0;
-    const detentionWarningErrors = [];
-    try {
-      const rosterStudentIds = new Set(roster.map((r) => r.studentId));
-      const { students: shortageStudents } = await computeShortageStudents(
-        facultyId,
-        {
-          department: session.department,
-          semester: session.semester,
-          division: session.division,
-          subjectCode: session.subjectCode,
-        }
-      );
-      const impactedStudents = shortageStudents.filter((s) =>
-        rosterStudentIds.has(s.studentId)
-      );
-
-      for (const student of impactedStudents) {
-        try {
-          await sendDetentionWarningEmail({
-            studentName: student.name,
-            studentId: student.studentId,
-            department: student.department,
-            semester: student.semester,
-            studentEmail: student.studentEmail,
-            parentEmail: student.parentEmail,
-            attendedCount: student.presentSessions,
-            totalSessions: student.totalSessions,
-            attendancePercentage: student.attendancePercentage,
-          });
-          detentionWarningsSent += 1;
-        } catch (warnErr) {
-          detentionWarningErrors.push({
-            studentId: student.studentId,
-            reason: warnErr.message,
-          });
-        }
-      }
-    } catch (autoWarnErr) {
-      console.error(
-        "[SessionController] Failed during auto detention warning check:",
-        autoWarnErr.message
-      );
-    }
-
+    // Do not send immediate absentee or detention emails during/after live session scanning.
+    // Consolidated daily absentee digests are dispatched once per day after college hours.
     return res.json({
       session,
       roster,
-      emailsDispatched,
-      emailErrors,
-      detentionWarningsSent,
-      detentionWarningErrors,
+      emailsDispatched: 0,
+      emailErrors: [],
+      detentionWarningsSent: 0,
+      detentionWarningErrors: [],
     });
   } catch (err) {
     return next(err);

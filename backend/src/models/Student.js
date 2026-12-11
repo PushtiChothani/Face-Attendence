@@ -58,6 +58,11 @@ const studentSchema = new mongoose.Schema(
       type: [[Number]],
       default: undefined,
     },
+    lastAbsentAlertDate: {
+      type: String,
+      default: "",
+      trim: true,
+    },
   },
   {
     timestamps: true,

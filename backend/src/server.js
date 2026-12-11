@@ -11,6 +11,12 @@ const {
   getAttendanceShortage,
   sendDetentionWarning,
 } = require("./controllers/sessionController");
+const {
+  getDailyAlertSettings,
+  updateDailyAlertSettings,
+  triggerDailyConsolidatedAlerts,
+} = require("./controllers/alertController");
+const { startDailyAlertScheduler } = require("./services/dailyAlertService");
 const { protectFaculty, requireHod } = require("./middlewares/authMiddleware");
 const attendanceRoutes = require("./routes/attendanceRoutes");
 const authRoutes = require("./routes/authRoutes");
@@ -71,6 +77,13 @@ app.post(
   protectFaculty,
   sendDetentionWarning
 );
+app.get("/api/analytics/alert-settings", protectFaculty, getDailyAlertSettings);
+app.put("/api/analytics/alert-settings", protectFaculty, updateDailyAlertSettings);
+app.post(
+  "/api/analytics/dispatch-daily-alerts",
+  protectFaculty,
+  triggerDailyConsolidatedAlerts
+);
 
 app.use((err, _req, res, _next) => {
   if (err instanceof multer.MulterError) {
@@ -94,6 +107,7 @@ app.use((err, _req, res, _next) => {
 
 async function startServer() {
   await connectDB(MONGO_URI);
+  startDailyAlertScheduler();
   return app.listen(PORT, HOST, () => {
     console.log(`Backend server listening on http://${HOST}:${PORT}`);
   });

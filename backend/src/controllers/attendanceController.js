@@ -204,21 +204,11 @@ async function grantAttendance(req, res, next) {
       }
     );
 
-    let emailDispatched = false;
-    let emailError = null;
-    if (record.status === "ABSENT" && !record.absentEmailSent) {
-      const dispatchResult = await dispatchAbsenteeAlertForRecord(record, session);
-      emailDispatched = dispatchResult.sent;
-      if (!dispatchResult.sent && !dispatchResult.skipped) {
-        emailError = dispatchResult.reason;
-      }
-    }
-
     return res.status(201).json({
       message: `Attendance granted as ${record.status}.`,
       record,
-      emailDispatched,
-      emailError,
+      emailDispatched: false,
+      emailError: null,
     });
   } catch (err) {
     return next(err);
@@ -280,17 +270,7 @@ async function overrideAttendance(req, res, next) {
     record.markedBy = "FACULTY_OVERRIDE";
     await record.save();
 
-    let emailDispatched = false;
-    let emailError = null;
-    if (record.status === "ABSENT" && !record.absentEmailSent) {
-      const dispatchResult = await dispatchAbsenteeAlertForRecord(record, session);
-      emailDispatched = dispatchResult.sent;
-      if (!dispatchResult.sent && !dispatchResult.skipped) {
-        emailError = dispatchResult.reason;
-      }
-    }
-
-    return res.json({ record, emailDispatched, emailError });
+    return res.json({ record, emailDispatched: false, emailError: null });
   } catch (err) {
     return next(err);
   }
