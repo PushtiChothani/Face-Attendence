@@ -15,6 +15,7 @@ import {
 import {
   ACCENT_PRESETS,
   DEFAULT_BRANDING,
+  syncDocumentBranding,
 } from "../utils/branding";
 
 export default function InstitutionSettings({
@@ -63,6 +64,7 @@ export default function InstitutionSettings({
     e.preventDefault();
     const updated = onSaveBranding(form);
     setForm(updated);
+    syncDocumentBranding(updated);
     setSavedBanner("White-label institution settings saved.");
   }
 

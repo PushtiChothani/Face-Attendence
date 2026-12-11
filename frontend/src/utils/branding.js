@@ -49,7 +49,59 @@ export function saveBranding(branding) {
     // Ignore storage quota issues.
   }
   applyAccentTokens(normalized.accentId);
+  syncDocumentBranding(normalized);
   return normalized;
+}
+
+function getInstitutionMonogram(name) {
+  const words = String(name || "")
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+  if (words.length === 0) return "CA";
+  if (words.length === 1) return words[0].slice(0, 2).toUpperCase();
+  return `${words[0][0]}${words[1][0]}`.toUpperCase();
+}
+
+function escapeXmlText(value) {
+  return String(value || "").replace(/[<>&'"]/g, "");
+}
+
+export function buildMonogramFaviconDataUri(institutionName, accentId) {
+  const preset = ACCENT_PRESETS.find((p) => p.id === accentId) || ACCENT_PRESETS[0];
+  const initials = escapeXmlText(getInstitutionMonogram(institutionName));
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="16" fill="${preset.hex}"/><text x="50%" y="53%" dominant-baseline="middle" text-anchor="middle" fill="#ffffff" font-family="Inter,system-ui,-apple-system,sans-serif" font-size="26" font-weight="700" letter-spacing="-0.5">${initials}</text></svg>`;
+  return `data:image/svg+xml,${encodeURIComponent(svg)}`;
+}
+
+function upsertHeadIconLink(rel, href, isSvg) {
+  let link = document.head.querySelector(`link[rel="${rel}"]`);
+  if (!link) {
+    link = document.createElement("link");
+    link.setAttribute("rel", rel);
+    document.head.appendChild(link);
+  }
+  if (isSvg) {
+    link.setAttribute("type", "image/svg+xml");
+  } else {
+    link.removeAttribute("type");
+  }
+  link.setAttribute("href", href);
+}
+
+export function syncDocumentBranding(branding) {
+  if (typeof document === "undefined") return;
+  const institutionName =
+    String(branding?.institutionName || "").trim() || DEFAULT_BRANDING.institutionName;
+  document.title = `${institutionName} — Biometric Attendance ERP`;
+
+  const customLogo = typeof branding?.logoUrl === "string" ? branding.logoUrl.trim() : "";
+  const href =
+    customLogo || buildMonogramFaviconDataUri(institutionName, branding?.accentId);
+  const isSvg = !customLogo || href.startsWith("data:image/svg+xml") || /\.svg(\?|$)/i.test(href);
+
+  upsertHeadIconLink("icon", href, isSvg);
+  upsertHeadIconLink("shortcut icon", href, isSvg);
 }
 
 export function applyAccentTokens(accentId) {

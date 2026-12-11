@@ -4,11 +4,13 @@ import {
   BookPlus,
   Building2,
   IdCard,
+  KeyRound,
   Lock,
   LogIn,
   Mail,
   Phone,
   ScanFace,
+  ShieldCheck,
   User,
   UserPlus,
 } from "lucide-react";
@@ -16,6 +18,7 @@ import { setStoredAuth, signinFaculty, signupFaculty } from "../api/client";
 
 export default function FacultyAuth({ onAuthenticated, branding }) {
   const [mode, setMode] = useState("signin"); // "signin" | "signup"
+  const [role, setRole] = useState("FACULTY"); // "FACULTY" | "HOD"
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState("");
 
@@ -32,6 +35,7 @@ export default function FacultyAuth({ onAuthenticated, branding }) {
     designation: "Assistant Professor",
     phone: "",
     password: "",
+    hodAccessCode: "",
     initialSemester: "5",
     initialDivision: "A",
     initialClassroom: "",
@@ -47,6 +51,7 @@ export default function FacultyAuth({ onAuthenticated, branding }) {
       const data = await signinFaculty({
         identifier: signInForm.identifier.trim(),
         password: signInForm.password,
+        role,
       });
       setStoredAuth(data.token, data.faculty);
       onAuthenticated?.(data.faculty);
@@ -84,9 +89,15 @@ export default function FacultyAuth({ onAuthenticated, branding }) {
         fullName: signUpForm.fullName.trim(),
         email: signUpForm.email.trim().toLowerCase(),
         department: signUpForm.department.trim().toUpperCase(),
-        designation: signUpForm.designation.trim() || "Assistant Professor",
+        designation:
+          signUpForm.designation.trim() ||
+          (role === "HOD" ? "Head of Department" : "Assistant Professor"),
         phone: signUpForm.phone.trim(),
         password: signUpForm.password,
+        role,
+        ...(role === "HOD"
+          ? { hodAccessCode: signUpForm.hodAccessCode.trim() }
+          : {}),
         subjects,
       });
       setStoredAuth(data.token, data.faculty);
@@ -125,6 +136,45 @@ export default function FacultyAuth({ onAuthenticated, branding }) {
           </div>
         </div>
 
+        <div className="auth-role-switch" role="group" aria-label="Account Role">
+          <button
+            type="button"
+            className={`auth-role-btn ${role === "FACULTY" ? "active" : ""}`}
+            onClick={() => {
+              setRole("FACULTY");
+              setErrorMsg("");
+              setSignUpForm((prev) => ({
+                ...prev,
+                designation:
+                  prev.designation === "Head of Department"
+                    ? "Assistant Professor"
+                    : prev.designation,
+              }));
+            }}
+          >
+            <User size={15} />
+            <span>Faculty</span>
+          </button>
+          <button
+            type="button"
+            className={`auth-role-btn ${role === "HOD" ? "active" : ""}`}
+            onClick={() => {
+              setRole("HOD");
+              setErrorMsg("");
+              setSignUpForm((prev) => ({
+                ...prev,
+                designation:
+                  prev.designation === "Assistant Professor" || !prev.designation
+                    ? "Head of Department"
+                    : prev.designation,
+              }));
+            }}
+          >
+            <ShieldCheck size={15} />
+            <span>Head of Department (HOD)</span>
+          </button>
+        </div>
+
         <div className="auth-tabs" role="tablist">
           <button
             type="button"
@@ -146,7 +196,7 @@ export default function FacultyAuth({ onAuthenticated, branding }) {
             }}
           >
             <UserPlus size={16} />
-            Faculty Sign Up
+            {role === "HOD" ? "HOD Sign Up" : "Faculty Sign Up"}
           </button>
         </div>
 
@@ -201,7 +251,11 @@ export default function FacultyAuth({ onAuthenticated, branding }) {
               disabled={submitting}
             >
               <LogIn size={16} />
-              {submitting ? "Signing In..." : "Sign In to Workspace"}
+              {submitting
+                ? "Signing In..."
+                : role === "HOD"
+                  ? "Sign In to HOD Portal"
+                  : "Sign In to Workspace"}
             </button>
           </form>
         ) : (
@@ -331,6 +385,31 @@ export default function FacultyAuth({ onAuthenticated, branding }) {
               />
             </label>
 
+            {role === "HOD" && (
+              <div className="auth-hod-code-box">
+                <label className="field">
+                  <span>
+                    <KeyRound size={14} /> HOD Authorization Code
+                  </span>
+                  <input
+                    type="password"
+                    placeholder="Enter department HOD authorization code"
+                    value={signUpForm.hodAccessCode}
+                    onChange={(e) =>
+                      setSignUpForm((prev) => ({
+                        ...prev,
+                        hodAccessCode: e.target.value,
+                      }))
+                    }
+                    required
+                  />
+                </label>
+                <p className="muted-note">
+                  Required to register a Head of Department account with department-wide oversight.
+                </p>
+              </div>
+            )}
+
             <div className="auth-subsection">
               <div className="auth-subsection-title">
                 <BookPlus size={14} />
@@ -422,7 +501,11 @@ export default function FacultyAuth({ onAuthenticated, branding }) {
               disabled={submitting}
             >
               <UserPlus size={16} />
-              {submitting ? "Creating Faculty Account..." : "Create Faculty Account"}
+              {submitting
+                ? "Creating Faculty Account..."
+                : role === "HOD"
+                  ? "Create HOD Account"
+                  : "Create Faculty Account"}
             </button>
           </form>
         )}

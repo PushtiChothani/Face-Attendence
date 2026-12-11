@@ -1,6 +1,7 @@
 import React, { useEffect, useRef } from "react";
 import {
   BookOpen,
+  Building2,
   ChevronLeft,
   ChevronRight,
   ClipboardList,
@@ -231,6 +232,37 @@ export default function Sidebar({
               );
             })}
           </ul>
+
+          {faculty?.role === "HOD" && (
+            <div className="sidebar-hod-section">
+              {!collapsed && (
+                <div className="sidebar-nav-heading">HOD Oversight</div>
+              )}
+              <ul className="sidebar-nav-list">
+                <li>
+                  <button
+                    type="button"
+                    className={`sidebar-nav-item ${
+                      activeTab === "hod" ? "active" : ""
+                    }`}
+                    onClick={() => handleNavClick("hod")}
+                    aria-current={activeTab === "hod" ? "page" : undefined}
+                    title={collapsed ? "Department Faculty Directory" : undefined}
+                  >
+                    <Building2 size={18} className="sidebar-nav-icon" />
+                    {!collapsed && (
+                      <span className="sidebar-nav-label">
+                        Department Faculty Directory
+                      </span>
+                    )}
+                    {!collapsed && (
+                      <span className="sidebar-role-chip">HOD</span>
+                    )}
+                  </button>
+                </li>
+              </ul>
+            </div>
+          )}
         </nav>
 
         {/* Bottom Faculty Profile Card */}
@@ -247,7 +279,12 @@ export default function Sidebar({
               </div>
               {!collapsed && (
                 <div className="sidebar-profile-meta">
-                  <span className="sidebar-profile-name">{faculty?.fullName}</span>
+                  <span className="sidebar-profile-name">
+                    {faculty?.fullName}
+                    {faculty?.role === "HOD" && (
+                      <span className="sidebar-inline-hod">HOD</span>
+                    )}
+                  </span>
                   <span className="sidebar-profile-sub">
                     {faculty?.universityId} • {faculty?.department}
                   </span>

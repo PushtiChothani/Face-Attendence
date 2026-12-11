@@ -104,6 +104,36 @@ export async function updateFacultyProfile(payload) {
 }
 
 /**
+ * HOD: Fetch all registered faculty in the HOD's department with session & attendance stats.
+ */
+export async function getHodFacultyDirectory() {
+  const { data } = await apiClient.get("/hod/faculty");
+  return data;
+}
+
+/**
+ * HOD: Fetch department-wide lecture compliance across all assigned faculty subjects.
+ */
+export async function getHodLectureCompliance() {
+  const { data } = await apiClient.get("/hod/lecture-compliance");
+  return data;
+}
+
+/**
+ * HOD: Toggle or explicitly update a faculty member's active/approved status.
+ * @param {string} facultyId
+ * @param {boolean} [isApproved]
+ */
+export async function toggleHodFacultyStatus(facultyId, isApproved) {
+  const payload = typeof isApproved === "boolean" ? { isApproved } : {};
+  const { data } = await apiClient.patch(
+    `/hod/faculty/${encodeURIComponent(facultyId)}/status`,
+    payload
+  );
+  return data;
+}
+
+/**
  * Enroll or update a student with 3-5 facial images.
  * @param {FormData} formData
  */

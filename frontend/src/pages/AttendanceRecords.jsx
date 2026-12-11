@@ -17,6 +17,7 @@ import {
 import {
   deleteAttendanceRecord,
   deleteSession,
+  getHodFacultyDirectory,
   getSessionDetails,
   getSessionExportUrl,
   grantAttendance,
@@ -47,20 +48,34 @@ function buildCsvFilename(session) {
 }
 
 export default function AttendanceRecords({ faculty, activeSubject }) {
+  const isHod = String(faculty?.role || "FACULTY").toUpperCase() === "HOD";
   const activeDepartment = activeSubject?.department || faculty?.department || "";
   const activeSemester = activeSubject?.semester ? String(activeSubject.semester) : "";
   const activeDivision = activeSubject?.division || "";
   const activeSubjectCode = activeSubject?.subjectCode || "";
 
-  const [filters, setFilters] = useState({
-    semester: activeSemester,
-    division: activeDivision,
-    subjectCode: activeSubjectCode,
-    classroom: "",
-    department: activeDepartment,
-  });
+  const [filters, setFilters] = useState(() =>
+    isHod
+      ? {
+          semester: "",
+          division: "",
+          subjectCode: "",
+          classroom: "",
+          department: "",
+          facultyId: "",
+        }
+      : {
+          semester: activeSemester,
+          division: activeDivision,
+          subjectCode: activeSubjectCode,
+          classroom: "",
+          department: activeDepartment,
+          facultyId: "",
+        }
+  );
 
   useEffect(() => {
+    if (isHod) return;
     setFilters((prev) => ({
       ...prev,
       semester: activeSemester,
@@ -68,9 +83,10 @@ export default function AttendanceRecords({ faculty, activeSubject }) {
       subjectCode: activeSubjectCode,
       department: activeDepartment || prev.department,
     }));
-  }, [activeDepartment, activeSemester, activeDivision, activeSubjectCode]);
+  }, [isHod, activeDepartment, activeSemester, activeDivision, activeSubjectCode]);
 
   const [sessions, setSessions] = useState([]);
+  const [departmentFaculty, setDepartmentFaculty] = useState([]);
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState("");
 
@@ -85,27 +101,52 @@ export default function AttendanceRecords({ faculty, activeSubject }) {
   const [modalBanner, setModalBanner] = useState("");
   const [modalError, setModalError] = useState("");
 
-  const fetchEnrolledStudents = useCallback(async () => {
-    if (!activeDepartment || !activeSemester) {
-      setEnrolledStudents([]);
-      return;
-    }
-    try {
-      const params = {
-        department: activeDepartment,
-        semester: activeSemester,
-      };
-      if (activeDivision) params.division = activeDivision;
-      const data = await listStudents(params);
-      setEnrolledStudents(Array.isArray(data.students) ? data.students : []);
-    } catch {
-      // Keep UI functional if student roster fails to preload.
-    }
-  }, [activeDepartment, activeSemester, activeDivision]);
+  const fetchEnrolledStudentsForModal = useCallback(
+    async (sessionOverride = null) => {
+      const targetDept = sessionOverride?.department || activeDepartment;
+      const targetSem = sessionOverride?.semester || activeSemester;
+      const targetDiv = sessionOverride?.division ?? activeDivision;
+
+      if (!targetDept || !targetSem) {
+        setEnrolledStudents([]);
+        return;
+      }
+      try {
+        const params = {
+          department: targetDept,
+          semester: targetSem,
+        };
+        if (targetDiv) params.division = targetDiv;
+        const data = await listStudents(params);
+        setEnrolledStudents(Array.isArray(data.students) ? data.students : []);
+      } catch {
+        // Keep UI functional if student roster fails to preload.
+      }
+    },
+    [activeDepartment, activeSemester, activeDivision]
+  );
 
   useEffect(() => {
-    fetchEnrolledStudents();
-  }, [fetchEnrolledStudents]);
+    fetchEnrolledStudentsForModal();
+  }, [fetchEnrolledStudentsForModal]);
+
+  useEffect(() => {
+    if (!isHod) {
+      setDepartmentFaculty([]);
+      return;
+    }
+    let cancelled = false;
+    getHodFacultyDirectory()
+      .then((data) => {
+        if (!cancelled && Array.isArray(data?.faculty)) {
+          setDepartmentFaculty(data.faculty);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [isHod]);
 
   const fetchSessions = useCallback(async (activeFilters) => {
     setLoading(true);
@@ -126,6 +167,9 @@ export default function AttendanceRecords({ faculty, activeSubject }) {
       }
       if (activeFilters.department.trim()) {
         params.department = activeFilters.department.trim();
+      }
+      if (activeFilters.facultyId?.trim()) {
+        params.facultyId = activeFilters.facultyId.trim();
       }
 
       const data = await listSessions(params);
@@ -160,6 +204,7 @@ export default function AttendanceRecords({ faculty, activeSubject }) {
       subjectCode: "",
       classroom: "",
       department: "",
+      facultyId: "",
     });
   }
 
@@ -171,6 +216,9 @@ export default function AttendanceRecords({ faculty, activeSubject }) {
     try {
       const data = await getSessionDetails(sessionId);
       setSelectedDetail(data);
+      if (data?.session) {
+        fetchEnrolledStudentsForModal(data.session);
+      }
     } catch (err) {
       setErrorMsg(
         err?.response?.data?.error ||
@@ -350,17 +398,26 @@ export default function AttendanceRecords({ faculty, activeSubject }) {
       filters.division.trim() ||
       filters.subjectCode.trim() ||
       filters.classroom.trim() ||
-      filters.department.trim()
+      filters.department.trim() ||
+      filters.facultyId?.trim()
   );
 
   return (
     <div className="page-stack">
       <div className="page-header space-between">
         <div>
+          {isHod && (
+            <span className="eyebrow-pill">
+              Department-Wide HOD Class Records ({faculty?.department})
+            </span>
+          )}
           <h1>Attendance Records</h1>
           <p className="subtitle">
-            Browse subject-wise, semester-wise, and classroom-wise lecture attendance
-            history and export individual class sheets.
+            {isHod
+              ? `Unrestricted view of every lecture session conducted across ${
+                  faculty?.department || "your"
+                } department — click any row to inspect or export the full roster.`
+              : "Browse subject-wise, semester-wise, and classroom-wise lecture attendance history and export individual class sheets."}
           </p>
         </div>
 
@@ -445,16 +502,36 @@ export default function AttendanceRecords({ faculty, activeSubject }) {
             />
           </label>
 
-          <label className="field">
-            <span>Department</span>
-            <input
-              type="text"
-              name="department"
-              placeholder="e.g. CSE"
-              value={filters.department}
-              onChange={handleFilterChange}
-            />
-          </label>
+          {!isHod && (
+            <label className="field">
+              <span>Department</span>
+              <input
+                type="text"
+                name="department"
+                placeholder="e.g. CSE"
+                value={filters.department}
+                onChange={handleFilterChange}
+              />
+            </label>
+          )}
+
+          {isHod && (
+            <label className="field">
+              <span>Conducting Faculty</span>
+              <select
+                name="facultyId"
+                value={filters.facultyId}
+                onChange={handleFilterChange}
+              >
+                <option value="">All Department Faculty</option>
+                {departmentFaculty.map((member) => (
+                  <option key={member._id} value={member.universityId}>
+                    {member.fullName} ({member.universityId})
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
         </div>
       </div>
 
@@ -522,6 +599,7 @@ export default function AttendanceRecords({ faculty, activeSubject }) {
                 <tr>
                   <th>Date &amp; Time</th>
                   <th>Subject Code</th>
+                  {isHod && <th>Conducting Professor</th>}
                   <th>Classroom Name</th>
                   <th>Department &amp; Semester</th>
                   <th>Present / Total</th>
@@ -534,10 +612,26 @@ export default function AttendanceRecords({ faculty, activeSubject }) {
                   const isBusy = loadingDetailId === session._id;
                   const isDeleting = deletingSessionId === session._id;
                   const pct = Number(session.attendancePercentage) || 0;
+                  const profName =
+                    session.faculty?.fullName || session.facultyId || "—";
+                  const profId =
+                    session.faculty?.universityId || session.facultyId || "";
                   return (
-                    <tr key={session._id}>
+                    <tr
+                      key={session._id}
+                      className="clickable-row"
+                      onClick={() => handleViewDetails(session._id)}
+                    >
                       <td>{formatDateTime(session.startedAt)}</td>
                       <td className="mono font-medium">{session.subjectCode}</td>
+                      {isHod && (
+                        <td>
+                          <div className="font-medium">{profName}</div>
+                          {profId && (
+                            <span className="muted-note mono">{profId}</span>
+                          )}
+                        </td>
+                      )}
                       <td>{session.classroom}</td>
                       <td>
                         {session.department} • Sem {session.semester} • Div{" "}
@@ -555,7 +649,10 @@ export default function AttendanceRecords({ faculty, activeSubject }) {
                           {pct}%
                         </span>
                       </td>
-                      <td className="text-right">
+                      <td
+                        className="text-right"
+                        onClick={(e) => e.stopPropagation()}
+                      >
                         <div className="table-actions-inline">
                           <button
                             type="button"
@@ -607,7 +704,11 @@ export default function AttendanceRecords({ faculty, activeSubject }) {
                   {selectedDetail.session.division || "ALL"}
                 </h2>
                 <p className="subtitle">
-                  {formatDateTime(selectedDetail.session.startedAt)} •{" "}
+                  {formatDateTime(selectedDetail.session.startedAt)}
+                  {selectedDetail.session.faculty?.fullName
+                    ? ` • Prof. ${selectedDetail.session.faculty.fullName} (${selectedDetail.session.faculty.universityId})`
+                    : ""}
+                  {" • "}
                   {selectedDetail.summary?.presentCount ?? 0} /{" "}
                   {selectedDetail.summary?.totalStudents ?? 0} Present (
                   {selectedDetail.summary?.attendancePercentage ?? 0}%)

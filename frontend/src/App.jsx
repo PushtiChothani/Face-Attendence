@@ -24,6 +24,7 @@ import Dashboard from "./pages/Dashboard";
 import DetentionAlerts from "./pages/DetentionAlerts";
 import EnrollStudent from "./pages/EnrollStudent";
 import FacultyAuth from "./pages/FacultyAuth";
+import HodDashboard from "./pages/HodDashboard";
 import InstitutionSettings from "./pages/InstitutionSettings";
 import LiveSession from "./pages/LiveSession";
 import StudentSelfEnroll from "./pages/StudentSelfEnroll";
@@ -36,6 +37,7 @@ import {
   loadBranding,
   resolveEffectiveScheme,
   saveBranding,
+  syncDocumentBranding,
 } from "./utils/branding";
 
 const PAGE_TITLES = {
@@ -44,6 +46,7 @@ const PAGE_TITLES = {
   enroll: "Student Registry",
   records: "Class Records",
   alerts: "Detention & Alerts",
+  hod: "Department Faculty Directory",
   settings: "Institution Settings",
 };
 
@@ -81,7 +84,8 @@ export default function App() {
 
   useEffect(() => {
     applyAccentTokens(branding.accentId);
-  }, [branding.accentId]);
+    syncDocumentBranding(branding);
+  }, [branding]);
 
   useEffect(() => {
     applyColorSchemePreference(colorSchemePref);
@@ -449,6 +453,8 @@ export default function App() {
               activeSubject={activeSubject}
               onShortageCountChange={setShortageCount}
             />
+          ) : activeTab === "hod" && faculty?.role === "HOD" ? (
+            <HodDashboard faculty={faculty} />
           ) : (
             <InstitutionSettings
               branding={branding}
