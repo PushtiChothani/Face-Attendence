@@ -16,6 +16,7 @@ import {
   UserCog,
 } from "lucide-react";
 import { getAlertSettings, updateAlertSettings } from "../api/client";
+import { notifyTimetableSynced } from "../context/RealtimeScheduleContext";
 import {
   ACCENT_PRESETS,
   DEFAULT_BRANDING,
@@ -44,6 +45,7 @@ export default function InstitutionSettings({
     dispatchTime: "17:30",
     enabled: true,
     lastAutoDispatchDate: "",
+    demoTimeLockBypass: false,
   });
   const [loadingAlertSchedule, setLoadingAlertSchedule] = useState(true);
   const [savingAlertSchedule, setSavingAlertSchedule] = useState(false);
@@ -57,6 +59,7 @@ export default function InstitutionSettings({
           dispatchTime: data?.dispatchTime || "17:30",
           enabled: data?.enabled !== false,
           lastAutoDispatchDate: data?.lastAutoDispatchDate || "",
+          demoTimeLockBypass: Boolean(data?.demoTimeLockBypass),
         });
       })
       .catch(() => {})
@@ -77,15 +80,18 @@ export default function InstitutionSettings({
       const data = await updateAlertSettings({
         dispatchTime: alertSchedule.dispatchTime,
         enabled: alertSchedule.enabled,
+        demoTimeLockBypass: alertSchedule.demoTimeLockBypass,
       });
       setAlertSchedule({
         dispatchTime: data?.dispatchTime || alertSchedule.dispatchTime,
         enabled: data?.enabled !== false,
         lastAutoDispatchDate: data?.lastAutoDispatchDate || "",
+        demoTimeLockBypass: Boolean(data?.demoTimeLockBypass),
       });
       setSavedBanner(
-        data?.message || "End-of-day parent alert schedule updated."
+        data?.message || "Schedule & attendance policy settings updated."
       );
+      notifyTimetableSynced();
     } catch (err) {
       setLogoError(
         err?.response?.data?.error ||
@@ -343,6 +349,26 @@ export default function InstitutionSettings({
                   }
                   disabled={loadingAlertSchedule || !alertSchedule.enabled}
                   required
+                />
+              </label>
+
+              <label className="schedule-toggle-row">
+                <div>
+                  <strong>Demo Time-Lock Bypass (Off-Schedule Testing)</strong>
+                  <span className="muted-note">
+                    Allow starting biometric attendance sessions outside scheduled timetable hours for demos and presentations.
+                  </span>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={alertSchedule.demoTimeLockBypass}
+                  onChange={(e) =>
+                    setAlertSchedule((prev) => ({
+                      ...prev,
+                      demoTimeLockBypass: e.target.checked,
+                    }))
+                  }
+                  disabled={loadingAlertSchedule}
                 />
               </label>
 

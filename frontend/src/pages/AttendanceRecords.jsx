@@ -3,13 +3,17 @@ import {
   BookOpen,
   CalendarDays,
   ClipboardList,
+  Clock,
   Download,
   Eye,
   Filter,
+  Lock,
   Percent,
   RefreshCw,
   RotateCcw,
+  Send,
   Trash2,
+  Unlock,
   X,
   AlertCircle,
   CheckCircle2,
@@ -23,17 +27,39 @@ import {
   grantAttendance,
   listSessions,
   listStudents,
+  requestSessionEdit,
   resendAttendanceEmail,
   toggleAttendance,
 } from "../api/client";
 import AttendanceTable from "../components/AttendanceTable";
+import HodCascadingFilters from "../components/HodCascadingFilters";
+import {
+  notifyTimetableSynced,
+  useRealtimeSchedule,
+} from "../context/RealtimeScheduleContext";
+import { formatFullDayDate, isSameLocalDate } from "../utils/scheduleSlots";
+import { matchesTermType, sortSubjects } from "../utils/subjects";
+
+function formatCountdown(targetIsoOrDate, nowDate) {
+  if (!targetIsoOrDate) return "";
+  const target = new Date(targetIsoOrDate).getTime();
+  const diffMs = target - nowDate.getTime();
+  if (Number.isNaN(target) || diffMs <= 0) return "0:00";
+  const totalSec = Math.floor(diffMs / 1000);
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  return `${mins}:${String(secs).padStart(2, "0")}`;
+}
 
 function formatDateTime(value) {
   if (!value) return "—";
-  return new Date(value).toLocaleString("en-IN", {
-    dateStyle: "medium",
-    timeStyle: "short",
+  const d = new Date(value);
+  if (Number.isNaN(d.getTime())) return "—";
+  const timePart = d.toLocaleTimeString("en-US", {
+    hour: "numeric",
+    minute: "2-digit",
   });
+  return `${formatFullDayDate(d)} • ${timePart}`;
 }
 
 function buildCsvFilename(session) {
@@ -49,6 +75,13 @@ function buildCsvFilename(session) {
 
 export default function AttendanceRecords({ faculty, activeSubject }) {
   const isHod = String(faculty?.role || "FACULTY").toUpperCase() === "HOD";
+  const {
+    now,
+    demoTimeBypass,
+    isSameDayEditOpen,
+    todayFormatted,
+    syncTick,
+  } = useRealtimeSchedule();
   const activeDepartment = activeSubject?.department || faculty?.department || "";
   const activeSemester = activeSubject?.semester ? String(activeSubject.semester) : "";
   const activeDivision = activeSubject?.division || "";
@@ -57,18 +90,18 @@ export default function AttendanceRecords({ faculty, activeSubject }) {
   const [filters, setFilters] = useState(() =>
     isHod
       ? {
+          termType: "ALL",
           semester: "",
           division: "",
           subjectCode: "",
-          classroom: "",
           department: "",
           facultyId: "",
         }
       : {
+          termType: "ALL",
           semester: activeSemester,
           division: activeDivision,
           subjectCode: activeSubjectCode,
-          classroom: "",
           department: activeDepartment,
           facultyId: "",
         }
@@ -98,6 +131,10 @@ export default function AttendanceRecords({ faculty, activeSubject }) {
   const [resendingId, setResendingId] = useState(null);
   const [deletingRecordId, setDeletingRecordId] = useState(null);
   const [granting, setGranting] = useState(false);
+  const [unlockModalSession, setUnlockModalSession] = useState(null);
+  const [unlockReason, setUnlockReason] = useState("");
+  const [submittingUnlock, setSubmittingUnlock] = useState(false);
+  const [pageBanner, setPageBanner] = useState("");
   const [modalBanner, setModalBanner] = useState("");
   const [modalError, setModalError] = useState("");
 
@@ -162,9 +199,6 @@ export default function AttendanceRecords({ faculty, activeSubject }) {
       if (activeFilters.subjectCode.trim()) {
         params.subjectCode = activeFilters.subjectCode.trim();
       }
-      if (activeFilters.classroom.trim()) {
-        params.classroom = activeFilters.classroom.trim();
-      }
       if (activeFilters.department.trim()) {
         params.department = activeFilters.department.trim();
       }
@@ -190,7 +224,71 @@ export default function AttendanceRecords({ faculty, activeSubject }) {
       fetchSessions(filters);
     }, 200);
     return () => clearTimeout(timer);
-  }, [filters, fetchSessions]);
+  }, [filters, fetchSessions, syncTick]);
+
+  function getSessionAccessMeta(sess) {
+    if (!sess) return { isLocked: true, mode: "LOCKED", countdown: "" };
+    if (isHod) return { isLocked: false, mode: "HOD", countdown: "" };
+    if (demoTimeBypass) {
+      return { isLocked: false, mode: "DEMO_BYPASS", countdown: "" };
+    }
+    if (
+      isSameLocalDate(sess.startedAt || sess.createdAt, now) &&
+      isSameDayEditOpen
+    ) {
+      const sixPmDeadline = new Date(now);
+      sixPmDeadline.setHours(18, 0, 0, 0);
+      return {
+        isLocked: false,
+        mode: "SAME_DAY_UNTIL_6PM",
+        countdown: formatCountdown(sixPmDeadline, now),
+      };
+    }
+    if (
+      sess.approvedUntil &&
+      now.getTime() < new Date(sess.approvedUntil).getTime()
+    ) {
+      return {
+        isLocked: false,
+        mode: "HOD_APPROVED",
+        countdown: formatCountdown(sess.approvedUntil, now),
+      };
+    }
+    return {
+      isLocked: true,
+      mode: "LOCKED",
+      countdown: "",
+      editRequestStatus: sess.editRequestStatus || null,
+    };
+  }
+
+  async function handleRequestUnlockSubmit(e) {
+    e.preventDefault();
+    if (!unlockModalSession?._id || !unlockReason.trim()) return;
+    setSubmittingUnlock(true);
+    setErrorMsg("");
+    try {
+      const res = await requestSessionEdit(
+        unlockModalSession._id,
+        unlockReason.trim()
+      );
+      setPageBanner(
+        res?.message || "Unlock request sent to your Head of Department for review."
+      );
+      setUnlockModalSession(null);
+      setUnlockReason("");
+      notifyTimetableSynced();
+      await fetchSessions(filters);
+    } catch (err) {
+      setErrorMsg(
+        err?.response?.data?.error ||
+          err?.message ||
+          "Failed to submit HOD unlock request."
+      );
+    } finally {
+      setSubmittingUnlock(false);
+    }
+  }
 
   function handleFilterChange(e) {
     const { name, value } = e.target;
@@ -199,10 +297,10 @@ export default function AttendanceRecords({ faculty, activeSubject }) {
 
   function handleClearFilters() {
     setFilters({
+      termType: "ALL",
       semester: "",
       division: "",
       subjectCode: "",
-      classroom: "",
       department: "",
       facultyId: "",
     });
@@ -367,37 +465,65 @@ export default function AttendanceRecords({ faculty, activeSubject }) {
     }
   }
 
-  const totalClasses = sessions.length;
+  const hodFilterSubjects = useMemo(() => {
+    if (!isHod) return [];
+    const seen = new Map();
+    for (const member of departmentFaculty) {
+      for (const sub of member.subjects || []) {
+        const key = `${Number(sub.semester)}::${String(sub.subjectCode || "").toUpperCase()}::${String(sub.division || "ALL").toUpperCase()}`;
+        if (!seen.has(key)) {
+          seen.set(key, {
+            semester: Number(sub.semester),
+            subjectCode: String(sub.subjectCode || "").toUpperCase(),
+            subjectName: sub.subjectName || "",
+            division: String(sub.division || "ALL").toUpperCase(),
+          });
+        }
+      }
+    }
+    return sortSubjects(Array.from(seen.values()));
+  }, [isHod, departmentFaculty]);
+
+  const displayedSessions = useMemo(() => {
+    if (!isHod || !filters.termType || filters.termType === "ALL") {
+      return sessions;
+    }
+    return sessions.filter((s) => matchesTermType(s.semester, filters.termType));
+  }, [isHod, sessions, filters.termType]);
+
+  const totalClasses = displayedSessions.length;
   const avgAttendancePct = useMemo(() => {
-    if (sessions.length === 0) return 0;
-    const sum = sessions.reduce(
+    if (displayedSessions.length === 0) return 0;
+    const sum = displayedSessions.reduce(
       (acc, s) => acc + (Number(s.attendancePercentage) || 0),
       0
     );
-    return Number((sum / sessions.length).toFixed(1));
-  }, [sessions]);
+    return Number((sum / displayedSessions.length).toFixed(1));
+  }, [displayedSessions]);
 
   const subjectBreakdown = useMemo(() => {
     const map = new Map();
-    for (const s of sessions) {
+    for (const s of displayedSessions) {
       const key = s.subjectCode || "UNKNOWN";
       const entry = map.get(key) || { subjectCode: key, classes: 0, pctSum: 0 };
       entry.classes += 1;
       entry.pctSum += Number(s.attendancePercentage) || 0;
       map.set(key, entry);
     }
-    return Array.from(map.values()).map((entry) => ({
-      subjectCode: entry.subjectCode,
-      classes: entry.classes,
-      avgPct: Number((entry.pctSum / entry.classes).toFixed(1)),
-    }));
-  }, [sessions]);
+    return Array.from(map.values())
+      .map((entry) => ({
+        subjectCode: entry.subjectCode,
+        classes: entry.classes,
+        avgPct: Number((entry.pctSum / entry.classes).toFixed(1)),
+      }))
+      .sort((a, b) => a.subjectCode.localeCompare(b.subjectCode));
+  }, [displayedSessions]);
 
   const hasActiveFilter = Boolean(
-    filters.semester.trim() ||
+    (filters.termType && filters.termType !== "ALL") ||
+      filters.semester.trim() ||
       filters.division.trim() ||
       filters.subjectCode.trim() ||
-      filters.classroom.trim() ||
       filters.department.trim() ||
       filters.facultyId?.trim()
   );
@@ -406,18 +532,24 @@ export default function AttendanceRecords({ faculty, activeSubject }) {
     <div className="page-stack">
       <div className="page-header space-between">
         <div>
-          {isHod && (
-            <span className="eyebrow-pill">
-              Department-Wide HOD Class Records ({faculty?.department})
+          <div className="flex-row wrap-row mb-half">
+            {isHod && (
+              <span className="eyebrow-pill">
+                Department-Wide HOD Class Records ({faculty?.department})
+              </span>
+            )}
+            <span className="today-date-badge">
+              <CalendarDays size={13} />
+              Today: {todayFormatted || formatFullDayDate(now)}
             </span>
-          )}
+          </div>
           <h1>Attendance Records</h1>
           <p className="subtitle">
             {isHod
               ? `Unrestricted view of every lecture session conducted across ${
                   faculty?.department || "your"
                 } department — click any row to inspect or export the full roster.`
-              : "Browse subject-wise, semester-wise, and classroom-wise lecture attendance history and export individual class sheets."}
+              : "Browse subject-wise, semester-wise, and division-wise lecture attendance history and export individual class sheets."}
           </p>
         </div>
 
@@ -431,6 +563,22 @@ export default function AttendanceRecords({ faculty, activeSubject }) {
           Refresh
         </button>
       </div>
+
+      {pageBanner && (
+        <div className="alert alert-success space-between">
+          <div className="flex-row">
+            <CheckCircle2 size={18} />
+            <span>{pageBanner}</span>
+          </div>
+          <button
+            type="button"
+            className="btn btn-outline btn-sm"
+            onClick={() => setPageBanner("")}
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
 
       {errorMsg && (
         <div className="alert alert-error">
@@ -457,65 +605,20 @@ export default function AttendanceRecords({ faculty, activeSubject }) {
           )}
         </div>
 
-        <div className="records-filter-grid">
-          <label className="field">
-            <span>Semester</span>
-            <input
-              type="text"
-              name="semester"
-              placeholder="e.g. 5"
-              value={filters.semester}
-              onChange={handleFilterChange}
-            />
-          </label>
-
-          <label className="field">
-            <span>Division</span>
-            <input
-              type="text"
-              name="division"
-              placeholder="e.g. A or ALL"
-              value={filters.division}
-              onChange={handleFilterChange}
-            />
-          </label>
-
-          <label className="field">
-            <span>Subject Code</span>
-            <input
-              type="text"
-              name="subjectCode"
-              placeholder="e.g. CS501"
-              value={filters.subjectCode}
-              onChange={handleFilterChange}
-            />
-          </label>
-
-          <label className="field">
-            <span>Classroom</span>
-            <input
-              type="text"
-              name="classroom"
-              placeholder="e.g. LH-302"
-              value={filters.classroom}
-              onChange={handleFilterChange}
-            />
-          </label>
-
-          {!isHod && (
-            <label className="field">
-              <span>Department</span>
-              <input
-                type="text"
-                name="department"
-                placeholder="e.g. CSE"
-                value={filters.department}
-                onChange={handleFilterChange}
-              />
-            </label>
-          )}
-
-          {isHod && (
+        {isHod ? (
+          <HodCascadingFilters
+            subjects={hodFilterSubjects}
+            value={filters}
+            onChange={(nextCascade) =>
+              setFilters((prev) => ({
+                ...prev,
+                termType: nextCascade.termType,
+                semester: nextCascade.semester,
+                subjectCode: nextCascade.subjectCode,
+                division: nextCascade.division,
+              }))
+            }
+          >
             <label className="field">
               <span>Conducting Faculty</span>
               <select
@@ -531,8 +634,54 @@ export default function AttendanceRecords({ faculty, activeSubject }) {
                 ))}
               </select>
             </label>
-          )}
-        </div>
+          </HodCascadingFilters>
+        ) : (
+          <div className="records-filter-grid">
+            <label className="field">
+              <span>Semester</span>
+              <input
+                type="text"
+                name="semester"
+                placeholder="e.g. 5"
+                value={filters.semester}
+                onChange={handleFilterChange}
+              />
+            </label>
+
+            <label className="field">
+              <span>Division</span>
+              <input
+                type="text"
+                name="division"
+                placeholder="e.g. A or ALL"
+                value={filters.division}
+                onChange={handleFilterChange}
+              />
+            </label>
+
+            <label className="field">
+              <span>Subject Code</span>
+              <input
+                type="text"
+                name="subjectCode"
+                placeholder="e.g. CS501"
+                value={filters.subjectCode}
+                onChange={handleFilterChange}
+              />
+            </label>
+
+            <label className="field">
+              <span>Department</span>
+              <input
+                type="text"
+                name="department"
+                placeholder="e.g. CSE"
+                value={filters.department}
+                onChange={handleFilterChange}
+              />
+            </label>
+          </div>
+        )}
       </div>
 
       <div className="records-summary-grid">
@@ -582,13 +731,13 @@ export default function AttendanceRecords({ faculty, activeSubject }) {
         <div className="card-header space-between">
           <div className="flex-row">
             <ClipboardList size={18} />
-            <h2>Lecture Sessions ({sessions.length})</h2>
+            <h2>Lecture Sessions ({displayedSessions.length})</h2>
           </div>
         </div>
 
-        {loading && sessions.length === 0 ? (
+        {loading && displayedSessions.length === 0 ? (
           <p className="muted-note">Loading attendance records...</p>
-        ) : sessions.length === 0 ? (
+        ) : displayedSessions.length === 0 ? (
           <p className="muted-note">
             No lecture sessions match the current filters.
           </p>
@@ -600,7 +749,6 @@ export default function AttendanceRecords({ faculty, activeSubject }) {
                   <th>Date &amp; Time</th>
                   <th>Subject Code</th>
                   {isHod && <th>Conducting Professor</th>}
-                  <th>Classroom Name</th>
                   <th>Department &amp; Semester</th>
                   <th>Present / Total</th>
                   <th>Attendance %</th>
@@ -608,9 +756,11 @@ export default function AttendanceRecords({ faculty, activeSubject }) {
                 </tr>
               </thead>
               <tbody>
-                {sessions.map((session) => {
+                {displayedSessions.map((session) => {
                   const isBusy = loadingDetailId === session._id;
                   const isDeleting = deletingSessionId === session._id;
+                  const access = getSessionAccessMeta(session);
+                  const isLocked = access.isLocked;
                   const pct = Number(session.attendancePercentage) || 0;
                   const profName =
                     session.faculty?.fullName || session.facultyId || "—";
@@ -632,7 +782,6 @@ export default function AttendanceRecords({ faculty, activeSubject }) {
                           )}
                         </td>
                       )}
-                      <td>{session.classroom}</td>
                       <td>
                         {session.department} • Sem {session.semester} • Div{" "}
                         {session.division || "ALL"}
@@ -648,6 +797,27 @@ export default function AttendanceRecords({ faculty, activeSubject }) {
                         >
                           {pct}%
                         </span>
+                        {access.mode === "SAME_DAY_UNTIL_6PM" ? (
+                          <span className="grace-status-pill ml-half">
+                            <Clock size={11} />
+                            Open until 6:00 PM ({access.countdown})
+                          </span>
+                        ) : access.mode === "HOD_APPROVED" ? (
+                          <span className="grace-status-pill ml-half">
+                            <Unlock size={11} />
+                            HOD Unlocked ({access.countdown})
+                          </span>
+                        ) : isLocked && access.editRequestStatus === "PENDING" ? (
+                          <span className="pending-hod-pill ml-half">
+                            <Clock size={11} />
+                            Pending HOD Approval
+                          </span>
+                        ) : isLocked ? (
+                          <span className="locked-status-pill ml-half">
+                            <Lock size={11} />
+                            Locked (6:00 PM Cutoff)
+                          </span>
+                        ) : null}
                       </td>
                       <td
                         className="text-right"
@@ -656,22 +826,49 @@ export default function AttendanceRecords({ faculty, activeSubject }) {
                         <div className="table-actions-inline">
                           <button
                             type="button"
-                            className="btn btn-outline btn-sm"
+                            className={`btn btn-sm ${
+                              access.mode === "SAME_DAY_UNTIL_6PM" ||
+                              access.mode === "HOD_APPROVED"
+                                ? "btn-emerald"
+                                : "btn-outline"
+                            }`}
                             onClick={() => handleViewDetails(session._id)}
                             disabled={isBusy || isDeleting}
                           >
                             <Eye size={14} />
-                            {isBusy ? "Loading..." : "View Attendance"}
+                            {isBusy
+                              ? "Loading..."
+                              : access.mode === "SAME_DAY_UNTIL_6PM"
+                                ? "Edit Today's Attendance (Open until 6:00 PM)"
+                                : access.mode === "HOD_APPROVED"
+                                  ? "Edit Attendance (HOD Unlocked)"
+                                  : "View Attendance"}
                           </button>
-                          <button
-                            type="button"
-                            className="btn btn-danger btn-sm"
-                            onClick={() => handleDeleteSession(session)}
-                            disabled={isBusy || isDeleting}
-                          >
-                            <Trash2 size={13} />
-                            {isDeleting ? "Deleting..." : "Delete Session"}
-                          </button>
+                          {isLocked && access.editRequestStatus !== "PENDING" && (
+                            <button
+                              type="button"
+                              className="btn btn-warning btn-sm"
+                              onClick={() => {
+                                setUnlockModalSession(session);
+                                setUnlockReason("");
+                              }}
+                              disabled={isBusy}
+                            >
+                              <Unlock size={13} />
+                              Request HOD Unlock
+                            </button>
+                          )}
+                          {!isLocked && (
+                            <button
+                              type="button"
+                              className="btn btn-danger btn-sm"
+                              onClick={() => handleDeleteSession(session)}
+                              disabled={isBusy || isDeleting}
+                            >
+                              <Trash2 size={13} />
+                              {isDeleting ? "Deleting..." : "Delete Session"}
+                            </button>
+                          )}
                         </div>
                       </td>
                     </tr>
@@ -715,54 +912,197 @@ export default function AttendanceRecords({ faculty, activeSubject }) {
                 </p>
               </div>
 
-              <div className="flex-row">
-                <a
-                  href={getSessionExportUrl(selectedDetail.session._id)}
-                  download={buildCsvFilename(selectedDetail.session)}
-                  className="btn btn-primary btn-sm"
-                >
-                  <Download size={14} />
-                  Export Class CSV
-                </a>
-                <button
-                  type="button"
-                  className="btn btn-outline btn-sm"
-                  onClick={() => setSelectedDetail(null)}
-                >
-                  <X size={14} />
-                  Close
-                </button>
-              </div>
+              {(() => {
+                const detailAccess = getSessionAccessMeta(selectedDetail.session);
+                return (
+                  <div className="flex-row wrap-row">
+                    {detailAccess.mode === "SAME_DAY_UNTIL_6PM" ? (
+                      <span className="grace-status-pill">
+                        <Clock size={12} />
+                        Open until 6:00 PM ({detailAccess.countdown} left)
+                      </span>
+                    ) : detailAccess.mode === "HOD_APPROVED" ? (
+                      <span className="grace-status-pill">
+                        <Unlock size={12} />
+                        HOD Unlocked ({detailAccess.countdown} left)
+                      </span>
+                    ) : detailAccess.isLocked ? (
+                      <span className="locked-status-pill">
+                        <Lock size={12} />
+                        {detailAccess.editRequestStatus === "PENDING"
+                          ? "Pending HOD Approval"
+                          : "Locked (6:00 PM Cutoff)"}
+                      </span>
+                    ) : null}
+                    {detailAccess.isLocked &&
+                      detailAccess.editRequestStatus !== "PENDING" && (
+                        <button
+                          type="button"
+                          className="btn btn-warning btn-sm"
+                          onClick={() => {
+                            setUnlockModalSession(selectedDetail.session);
+                            setUnlockReason("");
+                          }}
+                        >
+                          <Unlock size={13} />
+                          Request HOD Unlock
+                        </button>
+                      )}
+                    <a
+                      href={getSessionExportUrl(selectedDetail.session._id)}
+                      download={buildCsvFilename(selectedDetail.session)}
+                      className="btn btn-primary btn-sm"
+                    >
+                      <Download size={14} />
+                      Export Class CSV
+                    </a>
+                    <button
+                      type="button"
+                      className="btn btn-outline btn-sm"
+                      onClick={() => setSelectedDetail(null)}
+                    >
+                      <X size={14} />
+                      Close
+                    </button>
+                  </div>
+                );
+              })()}
             </div>
 
             <div className="modal-body">
-              {modalError && (
-                <div className="alert alert-error mb-1">
-                  <AlertCircle size={16} />
-                  <span>{modalError}</span>
-                </div>
-              )}
+              {(() => {
+                const detailAccess = getSessionAccessMeta(selectedDetail.session);
+                return (
+                  <>
+                    {detailAccess.mode === "SAME_DAY_UNTIL_6PM" && (
+                      <div className="alert alert-success mb-1">
+                        <Clock size={16} />
+                        <span>
+                          <strong>Same-Day Attendance Editing Open Until 6:00 PM:</strong> You can edit or toggle today&apos;s student attendance for the next{" "}
+                          <strong className="mono">{detailAccess.countdown}</strong> until 6:00 PM.
+                        </span>
+                      </div>
+                    )}
 
-              {modalBanner && (
-                <div className="alert alert-success mb-1">
-                  <CheckCircle2 size={16} />
-                  <span>{modalBanner}</span>
-                </div>
-              )}
+                    {detailAccess.mode === "HOD_APPROVED" && (
+                      <div className="alert alert-success mb-1">
+                        <Unlock size={16} />
+                        <span>
+                          <strong>HOD Temporary Unlock Active:</strong> Editing is unlocked for{" "}
+                          <strong className="mono">{detailAccess.countdown}</strong>.
+                        </span>
+                      </div>
+                    )}
 
-              <AttendanceTable
-                roster={selectedDetail.roster || []}
-                onToggle={handleModalToggle}
-                togglingId={togglingId}
-                onResendEmail={handleModalResendEmail}
-                resendingId={resendingId}
-                onDeleteRecord={handleModalDeleteRecord}
-                deletingRecordId={deletingRecordId}
-                enrolledStudents={enrolledStudents}
-                onGrantAttendance={handleModalGrantAttendance}
-                granting={granting}
-              />
+                    {detailAccess.isLocked && (
+                      <div className="alert alert-warning mb-1">
+                        <Lock size={16} />
+                        <span>
+                          <strong>Daily 6:00 PM Attendance Cutoff Reached:</strong> Attendance for today locked at 6:00 PM. Request HOD approval to unlock editing for 1 hour.
+                        </span>
+                      </div>
+                    )}
+
+                    {modalError && (
+                      <div className="alert alert-error mb-1">
+                        <AlertCircle size={16} />
+                        <span>{modalError}</span>
+                      </div>
+                    )}
+
+                    {modalBanner && (
+                      <div className="alert alert-success mb-1">
+                        <CheckCircle2 size={16} />
+                        <span>{modalBanner}</span>
+                      </div>
+                    )}
+
+                    <AttendanceTable
+                      roster={selectedDetail.roster || []}
+                      onToggle={handleModalToggle}
+                      togglingId={togglingId}
+                      onResendEmail={handleModalResendEmail}
+                      resendingId={resendingId}
+                      onDeleteRecord={handleModalDeleteRecord}
+                      deletingRecordId={deletingRecordId}
+                      enrolledStudents={enrolledStudents}
+                      onGrantAttendance={handleModalGrantAttendance}
+                      granting={granting}
+                      readOnly={detailAccess.isLocked}
+                    />
+                  </>
+                );
+              })()}
             </div>
+          </div>
+        </div>
+      )}
+
+      {unlockModalSession && (
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Request HOD Attendance Unlock"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setUnlockModalSession(null);
+          }}
+        >
+          <div className="modal-card modal-card-confirm">
+            <div className="modal-header space-between tt-modal-header">
+              <div className="tt-modal-title-group">
+                <h2 className="modal-title flex-row">
+                  <Unlock size={17} />
+                  Request HOD Unlock
+                </h2>
+                <p className="tt-modal-subtitle">
+                  {unlockModalSession.subjectCode} • Sem {unlockModalSession.semester} Div{" "}
+                  {unlockModalSession.division || "ALL"} •{" "}
+                  {formatDateTime(unlockModalSession.startedAt)}
+                </p>
+              </div>
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={() => setUnlockModalSession(null)}
+                aria-label="Close unlock request modal"
+              >
+                <X size={17} />
+              </button>
+            </div>
+
+            <form onSubmit={handleRequestUnlockSubmit} className="modal-body tt-modal-body">
+              <div className="tt-field">
+                <label htmlFor="unlock-reason">Reason for Late Attendance Correction</label>
+                <textarea
+                  id="unlock-reason"
+                  rows={3}
+                  placeholder="e.g. Student CSE405 attended lab late due to medical dispensary visit..."
+                  value={unlockReason}
+                  onChange={(e) => setUnlockReason(e.target.value)}
+                  required
+                />
+              </div>
+
+              <div className="tt-modal-footer">
+                <button
+                  type="button"
+                  className="btn btn-outline"
+                  onClick={() => setUnlockModalSession(null)}
+                  disabled={submittingUnlock}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="btn btn-primary"
+                  disabled={submittingUnlock || !unlockReason.trim()}
+                >
+                  <Send size={14} />
+                  {submittingUnlock ? "Submitting..." : "Send Request to HOD"}
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       )}

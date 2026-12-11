@@ -3,12 +3,18 @@ import {
   Activity,
   AlertTriangle,
   ArrowUpRight,
-  BookOpen,
   CalendarCheck2,
+  CalendarDays,
+  CalendarPlus,
+  CheckCircle2,
+  Clock,
+  Coffee,
   GraduationCap,
   Layers,
+  Lock,
+  MapPin,
   Play,
-  Plus,
+  Radio,
   RefreshCw,
   ShieldAlert,
   TrendingDown,
@@ -19,7 +25,15 @@ import {
   listSessions,
   listStudents,
 } from "../api/client";
-import { buildSubjectKey } from "../utils/branding";
+import ExtraLectureModal from "../components/ExtraLectureModal";
+import { useRealtimeSchedule } from "../context/RealtimeScheduleContext";
+import {
+  formatFullDayDate,
+  LUNCH_BREAK,
+  formatTime12Hour,
+  getSlotTimeWindowStatus,
+  parseTimeToMinutes,
+} from "../utils/scheduleSlots";
 
 function isSameCalendarDay(dateValue, referenceDate) {
   if (!dateValue) return false;
@@ -50,11 +64,21 @@ export default function Dashboard({
 }) {
   const activeDepartment = activeSubject?.department || faculty?.department || "";
   const activeSemester = activeSubject?.semester ? String(activeSubject.semester) : "";
-  const activeDivision = activeSubject?.division || "";
-  const activeSubjectCode = activeSubject?.subjectCode || "";
 
   const [sessions, setSessions] = useState([]);
   const [students, setStudents] = useState([]);
+  const {
+    now: nowClock,
+    todaySchedule,
+    todayFormatted,
+    isSameDayEditOpen,
+    isPostCollegeEditWindow,
+    syncTick,
+    refreshSchedule,
+  } = useRealtimeSchedule();
+  const [scheduleScopeFilter, setScheduleScopeFilter] = useState("ALL"); // "ALL" | "SEMESTER"
+  const [extraModalOpen, setExtraModalOpen] = useState(false);
+  const [selectedSemester, setSelectedSemester] = useState(() => activeSemester || "");
   const [shortageData, setShortageData] = useState({
     count: 0,
     completedSessionsCount: 0,
@@ -63,19 +87,24 @@ export default function Dashboard({
   const [loading, setLoading] = useState(true);
   const [hoveredIdx, setHoveredIdx] = useState(null);
 
+  // Sync selectedSemester when active workspace switches semester
+  useEffect(() => {
+    if (activeSemester) {
+      setSelectedSemester(activeSemester);
+    }
+  }, [activeSemester]);
+
   const loadAnalytics = useCallback(async () => {
     setLoading(true);
     try {
+      const targetSemester = selectedSemester || activeSemester;
       const shortageParams = {};
       if (activeDepartment) shortageParams.department = activeDepartment;
-      if (activeSemester) shortageParams.semester = activeSemester;
-      if (activeDivision) shortageParams.division = activeDivision;
-      if (activeSubjectCode) shortageParams.subjectCode = activeSubjectCode;
+      if (targetSemester) shortageParams.semester = targetSemester;
 
       const studentParams = {};
       if (activeDepartment) studentParams.department = activeDepartment;
-      if (activeSemester) studentParams.semester = activeSemester;
-      if (activeDivision) studentParams.division = activeDivision;
+      if (targetSemester) studentParams.semester = targetSemester;
 
       const [sessionsRes, studentsRes, shortageRes] = await Promise.all([
         listSessions().catch(() => ({ sessions: [] })),
@@ -85,6 +114,7 @@ export default function Dashboard({
           completedSessionsCount: 0,
           students: [],
         })),
+        refreshSchedule(),
       ]);
 
       setSessions(Array.isArray(sessionsRes?.sessions) ? sessionsRes.sessions : []);
@@ -102,10 +132,22 @@ export default function Dashboard({
   }, [
     activeDepartment,
     activeSemester,
-    activeDivision,
-    activeSubjectCode,
+    selectedSemester,
+    refreshSchedule,
     onShortageCountChange,
   ]);
+
+  // Keep session metrics and attendance counts synced in real time with background 15s poll
+  useEffect(() => {
+    if (syncTick <= 0) return;
+    listSessions()
+      .then((res) => {
+        if (Array.isArray(res?.sessions)) {
+          setSessions(res.sessions);
+        }
+      })
+      .catch(() => {});
+  }, [syncTick]);
 
   useEffect(() => {
     loadAnalytics();
@@ -113,10 +155,6 @@ export default function Dashboard({
 
   const analytics = useMemo(() => {
     const now = new Date();
-    const todayClasses = sessions.filter((s) =>
-      isSameCalendarDay(s.startedAt || s.createdAt, now)
-    ).length;
-
     const sessionsWithRates = sessions.map((s) => {
       const total = Number(s.summary?.totalStudents ?? s.totalStudents ?? 0);
       const present = Number(s.summary?.presentCount ?? s.presentCount ?? 0);
@@ -128,29 +166,87 @@ export default function Dashboard({
             : 0;
       return {
         ...s,
+        semesterNum: Number(s.semester) || 0,
         total,
         present,
         pct,
       };
     });
 
+    // Aggregate per-semester stats for comparison strip
+    const semStatsMap = new Map();
+    for (const s of sessionsWithRates) {
+      if (s.semesterNum <= 0) continue;
+      if (!semStatsMap.has(s.semesterNum)) {
+        semStatsMap.set(s.semesterNum, {
+          semester: s.semesterNum,
+          sessionsCount: 0,
+          pctSum: 0,
+        });
+      }
+      const entry = semStatsMap.get(s.semesterNum);
+      entry.sessionsCount += 1;
+      entry.pctSum += s.pct;
+    }
+
+    // Ensure assigned subject semesters appear in pills even before sessions exist
+    for (const card of subjectCards) {
+      const semNum = Number(card.semester) || 0;
+      if (semNum > 0 && !semStatsMap.has(semNum)) {
+        semStatsMap.set(semNum, {
+          semester: semNum,
+          sessionsCount: 0,
+          pctSum: 0,
+        });
+      }
+    }
+
+    const semesterBreakdown = Array.from(semStatsMap.values())
+      .map((entry) => {
+        const avgPct =
+          entry.sessionsCount > 0
+            ? Math.round(entry.pctSum / entry.sessionsCount)
+            : 0;
+        return {
+          semester: entry.semester,
+          sessionsCount: entry.sessionsCount,
+          avgPct,
+          healthy: entry.sessionsCount === 0 || avgPct >= 75,
+        };
+      })
+      .sort((a, b) => a.semester - b.semester);
+
+    const availableSemesters = semesterBreakdown.map((item) => item.semester);
+    const resolvedSemester =
+      selectedSemester && Number(selectedSemester) > 0
+        ? Number(selectedSemester)
+        : availableSemesters[0] || 0;
+
+    const semesterSessions = resolvedSemester
+      ? sessionsWithRates.filter((s) => s.semesterNum === resolvedSemester)
+      : sessionsWithRates;
+
+    const todayClasses = semesterSessions.filter((s) =>
+      isSameCalendarDay(s.startedAt || s.createdAt, now)
+    ).length;
+
     const overallPct =
-      sessionsWithRates.length > 0
+      semesterSessions.length > 0
         ? Math.round(
-            sessionsWithRates.reduce((acc, s) => acc + s.pct, 0) /
-              sessionsWithRates.length
+            semesterSessions.reduce((acc, s) => acc + s.pct, 0) /
+              semesterSessions.length
           )
         : 0;
 
-    // Compare newer half vs older half for trend badge
+    // Compare newer half vs older half within the selected semester
     let attendanceDelta = 0;
-    if (sessionsWithRates.length >= 2) {
-      const mid = Math.floor(sessionsWithRates.length / 2);
+    if (semesterSessions.length >= 2) {
+      const mid = Math.floor(semesterSessions.length / 2);
       const newerAvg =
-        sessionsWithRates.slice(0, mid).reduce((a, b) => a + b.pct, 0) / mid;
+        semesterSessions.slice(0, mid).reduce((a, b) => a + b.pct, 0) / mid;
       const olderAvg =
-        sessionsWithRates.slice(mid).reduce((a, b) => a + b.pct, 0) /
-        (sessionsWithRates.length - mid);
+        semesterSessions.slice(mid).reduce((a, b) => a + b.pct, 0) /
+        (semesterSessions.length - mid);
       attendanceDelta = Math.round(newerAvg - olderAvg);
     }
 
@@ -160,28 +256,44 @@ export default function Dashboard({
         ? Math.round((faceEnrolledCount / students.length) * 100)
         : 0;
 
+    const semSubjectCards = resolvedSemester
+      ? subjectCards.filter((c) => Number(c.semester) === resolvedSemester)
+      : subjectCards;
+
     const batchKeys = new Set(
-      subjectCards.map(
+      semSubjectCards.map(
         (c) => `${c.department || ""}::${c.semester}::${c.division || "ALL"}`
       )
     );
 
-    const chartSeries = [...sessionsWithRates]
+    const chartSeries = [...semesterSessions]
       .slice(0, 10)
       .reverse();
 
     return {
+      resolvedSemester,
+      availableSemesters,
+      semesterBreakdown,
       todayClasses,
-      totalClasses: sessions.length,
+      semSessionCount: semesterSessions.length,
       overallPct,
       attendanceDelta,
-      activeBatches: Math.max(batchKeys.size, sessions.length > 0 ? 1 : 0),
+      activeBatches: Math.max(batchKeys.size, semesterSessions.length > 0 ? 1 : 0),
+      assignedSemSubjects: semSubjectCards.length || subjectCards.length,
       totalEnrolled: students.length,
       faceReadyPct,
       chartSeries,
-      recentSessions: sessionsWithRates.slice(0, 5),
+      recentSessions: semesterSessions.slice(0, 5),
     };
-  }, [sessions, students, subjectCards]);
+  }, [sessions, students, subjectCards, selectedSemester]);
+
+  useEffect(() => {
+    setHoveredIdx(null);
+  }, [analytics.resolvedSemester]);
+
+  function handleSelectSemester(semNum) {
+    setSelectedSemester(String(semNum));
+  }
 
   // SVG chart coordinate calculations
   const chartGeometry = useMemo(() => {
@@ -249,7 +361,26 @@ export default function Dashboard({
           </p>
         </div>
 
-        <div className="header-actions flex-row">
+        <div className="header-actions flex-row wrap-row">
+          {analytics.availableSemesters.length > 0 && (
+            <div className="semester-pills-bar" role="group" aria-label="Select dashboard semester">
+              {analytics.availableSemesters.map((sem) => {
+                const isActive = analytics.resolvedSemester === sem;
+                return (
+                  <button
+                    key={sem}
+                    type="button"
+                    className={`semester-pill-btn ${isActive ? "active" : ""}`}
+                    onClick={() => handleSelectSemester(sem)}
+                    aria-pressed={isActive}
+                  >
+                    Sem {sem}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
           <button
             type="button"
             className="btn btn-outline"
@@ -270,11 +401,37 @@ export default function Dashboard({
         </div>
       </div>
 
+      {(isPostCollegeEditWindow ||
+        (isSameDayEditOpen &&
+          (analytics.todayClasses > 0 ||
+            todaySchedule.slots.some((s) => s.sessionRecorded)))) && (
+        <div className="alert alert-success space-between">
+          <div className="flex-row">
+            <Clock size={18} />
+            <span>
+              <strong>Same-Day Attendance Editing Open Until 6:00 PM ({todayFormatted}):</strong>{" "}
+              You can review or edit attendance for today&apos;s earlier lectures inside Class Records until 6:00 PM.
+            </span>
+          </div>
+          <button
+            type="button"
+            className="btn btn-outline btn-sm"
+            onClick={() => onNavigate("records")}
+          >
+            Open Class Records
+          </button>
+        </div>
+      )}
+
       {/* 4 Executive KPI Cards with Trend Badges */}
       <div className="saas-kpi-grid">
         <div className="saas-kpi-card">
           <div className="saas-kpi-top">
-            <span className="saas-kpi-label">Overall Attendance %</span>
+            <span className="saas-kpi-label">
+              {analytics.resolvedSemester
+                ? `Sem ${analytics.resolvedSemester} Attendance %`
+                : "Overall Attendance %"}
+            </span>
             <div className="kpi-icon kpi-indigo">
               <Activity size={18} />
             </div>
@@ -297,8 +454,9 @@ export default function Dashboard({
             </span>
           </div>
           <span className="saas-kpi-foot">
-            Across {analytics.totalClasses} recorded lecture
-            {analytics.totalClasses === 1 ? "" : "s"}
+            Across {analytics.semSessionCount} recorded{" "}
+            {analytics.resolvedSemester ? `Sem ${analytics.resolvedSemester} ` : ""}
+            lecture{analytics.semSessionCount === 1 ? "" : "s"}
           </span>
         </div>
 
@@ -331,7 +489,7 @@ export default function Dashboard({
           <div className="saas-kpi-value-row">
             <strong className="saas-kpi-value">{analytics.todayClasses}</strong>
             <span className="trend-badge trend-up">
-              {subjectCards.length} assigned
+              {analytics.assignedSemSubjects} assigned
             </span>
           </div>
           <span className="saas-kpi-foot">
@@ -374,14 +532,95 @@ export default function Dashboard({
         </div>
       </div>
 
+      {/* Semester-Wise Attendance Overview Strip */}
+      {analytics.semesterBreakdown.length > 0 && (
+        <div className="card semester-overview-section">
+          <div className="card-header space-between wrap-row">
+            <div>
+              <h2>Semester-Wise Attendance Overview</h2>
+              <p className="muted-note">
+                Click any semester card to inspect its dedicated attendance KPIs and session trend.
+              </p>
+            </div>
+            <span className="hint-pill">
+              {analytics.semesterBreakdown.length} Active Semester
+              {analytics.semesterBreakdown.length === 1 ? "" : "s"}
+            </span>
+          </div>
+
+          <div className="semester-comparison-grid">
+            {analytics.semesterBreakdown.map((item) => {
+              const isSelected = analytics.resolvedSemester === item.semester;
+              return (
+                <button
+                  key={item.semester}
+                  type="button"
+                  className={`semester-overview-card ${isSelected ? "is-selected" : ""}`}
+                  onClick={() => handleSelectSemester(item.semester)}
+                  aria-pressed={isSelected}
+                >
+                  <div className="sem-card-top">
+                    <span className="sem-card-title">Sem {item.semester}</span>
+                    <span
+                      className={`sem-health-badge ${
+                        item.sessionsCount === 0
+                          ? "badge-muted"
+                          : item.healthy
+                            ? "badge-success"
+                            : "badge-warning"
+                      }`}
+                    >
+                      {item.sessionsCount === 0 ? (
+                        "No Lectures"
+                      ) : item.healthy ? (
+                        <>
+                          <CheckCircle2 size={11} />
+                          &ge;75% Healthy
+                        </>
+                      ) : (
+                        <>
+                          <AlertTriangle size={11} />
+                          &lt;75% Attention
+                        </>
+                      )}
+                    </span>
+                  </div>
+
+                  <div className="sem-card-metrics">
+                    <strong className="sem-card-pct">{item.avgPct}%</strong>
+                    <span className="sem-card-count">
+                      {item.sessionsCount} lecture{item.sessionsCount === 1 ? "" : "s"}
+                    </span>
+                  </div>
+
+                  <div className="sem-card-bar-track">
+                    <div
+                      className={`sem-card-bar-fill ${
+                        item.avgPct >= 75 ? "fill-success" : "fill-warning"
+                      }`}
+                      style={{ width: `${Math.min(100, item.avgPct)}%` }}
+                    />
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
       {/* Interactive Attendance Trend Chart + 1-Click Start Scheduled Class */}
       <div className="dashboard-main-grid">
         <div className="card chart-card">
           <div className="card-header space-between">
             <div>
-              <h2>Attendance Trend Across Recent Sessions</h2>
+              <h2>
+                Attendance Trend Across Recent Sessions
+                {analytics.resolvedSemester ? ` — Sem ${analytics.resolvedSemester}` : ""}
+              </h2>
               <p className="muted-note">
-                Hover or focus any session point to inspect attendance rate against the 75% compliance benchmark.
+                {analytics.resolvedSemester
+                  ? `Showing recent Sem ${analytics.resolvedSemester} lectures against the 75% compliance benchmark.`
+                  : "Hover or focus any session point to inspect attendance rate against the 75% compliance benchmark."}
               </p>
             </div>
             <span className="hint-pill">75% Min Target</span>
@@ -390,7 +629,9 @@ export default function Dashboard({
           {chartGeometry.points.length === 0 ? (
             <div className="empty-state chart-empty">
               <p>
-                No completed sessions yet. Launch a class from the right panel to populate live attendance trend analytics.
+                {analytics.resolvedSemester
+                  ? `No completed sessions recorded for Sem ${analytics.resolvedSemester} yet. Launch a class from the right panel to populate trend analytics.`
+                  : "No completed sessions yet. Launch a class from the right panel to populate live attendance trend analytics."}
               </p>
             </div>
           ) : (
@@ -494,72 +735,212 @@ export default function Dashboard({
           )}
         </div>
 
-        {/* 1-Click Start Scheduled Class Cards */}
+        {/* Right Card: Real-Time Today's Schedule & Time-Gated Start Class */}
         <div className="card">
-          <div className="card-header space-between">
+          <div className="card-header space-between wrap-row">
             <div>
-              <h2>Start Scheduled Class</h2>
-              <p className="muted-note">1-click biometric kiosk launch</p>
-            </div>
-            <button
-              type="button"
-              className="btn btn-outline btn-sm"
-              onClick={onOpenProfile}
-            >
-              <Plus size={14} />
-              Edit Subjects
-            </button>
-          </div>
-
-          {subjectCards.length === 0 ? (
-            <div className="empty-state">
-              <p>
-                No subjects assigned yet. Add your teaching schedule in your Faculty Profile to enable 1-click class launch.
+              <h2 className="flex-row wrap-row">
+                <Clock size={18} />
+                <span>
+                  Today&apos;s Schedule — {todayFormatted || formatFullDayDate(nowClock)}
+                </span>
+                <span className="live-clock-pill">
+                  {nowClock.toLocaleTimeString([], {
+                    hour: "numeric",
+                    minute: "2-digit",
+                  })}
+                </span>
+              </h2>
+              <p className="muted-note">
+                Time-gated lecture feed synced from HOD Master Timetable (09:00 AM – 05:00 PM)
               </p>
+            </div>
+
+            <div className="flex-row">
+              {todaySchedule.demoTimeLockBypass && (
+                <span className="demo-bypass-pill">Demo Bypass ON</span>
+              )}
+              {analytics.resolvedSemester > 0 && todaySchedule.slots.length > 0 && (
+                <button
+                  type="button"
+                  className="btn btn-outline btn-xs"
+                  onClick={() =>
+                    setScheduleScopeFilter((prev) =>
+                      prev === "ALL" ? "SEMESTER" : "ALL"
+                    )
+                  }
+                >
+                  {scheduleScopeFilter === "ALL"
+                    ? `All Today (${todaySchedule.slots.length})`
+                    : `Sem ${analytics.resolvedSemester} Only`}
+                </button>
+              )}
               <button
                 type="button"
-                className="btn btn-primary btn-sm"
-                onClick={onOpenProfile}
+                className="btn btn-outline btn-sm"
+                onClick={() => setExtraModalOpen(true)}
               >
-                <Plus size={14} />
-                Add Assigned Subject
+                <CalendarPlus size={14} />
+                Arrange Extra Lecture
+              </button>
+              <button
+                type="button"
+                className="btn btn-outline btn-sm"
+                onClick={() => onNavigate("timetable")}
+              >
+                <CalendarDays size={14} />
+                Full Timetable
               </button>
             </div>
-          ) : (
-            <div className="scheduled-class-list">
-              {subjectCards.map((card) => {
-                const key = buildSubjectKey(card);
-                return (
-                  <div key={key} className="scheduled-class-card">
-                    <div className="scheduled-class-info">
-                      <div className="scheduled-class-title">
-                        <BookOpen size={15} />
-                        <strong>{card.subjectCode}</strong>
-                        <span className="scheduled-meta-pill">
-                          Sem {card.semester} • Div {card.division || "ALL"}
-                        </span>
-                      </div>
-                      <span className="scheduled-class-sub">
-                        {card.subjectName || card.department || "Assigned Subject"}
-                        {card.classroom ? ` • Room ${card.classroom}` : ""}
-                      </span>
-                    </div>
+          </div>
 
-                    <div className="scheduled-class-actions">
+          {(() => {
+            const visibleTodaySlots =
+              scheduleScopeFilter === "SEMESTER" && analytics.resolvedSemester
+                ? todaySchedule.slots.filter(
+                    (s) => Number(s.semester) === analytics.resolvedSemester
+                  )
+                : todaySchedule.slots;
+
+            if (visibleTodaySlots.length === 0) {
+              return (
+                <div className="empty-state">
+                  <p>
+                    {todaySchedule.dayOfWeek === "SUN"
+                      ? "Sunday — No regular classes scheduled today."
+                      : scheduleScopeFilter === "SEMESTER" &&
+                          todaySchedule.slots.length > 0
+                        ? `No lectures scheduled for Sem ${analytics.resolvedSemester} today. Switch to "All Today" to view your other lectures.`
+                        : "No published lectures scheduled for you today."}
+                  </p>
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    onClick={() => onNavigate("timetable")}
+                  >
+                    <CalendarDays size={14} />
+                    View Weekly Timetable
+                  </button>
+                </div>
+              );
+            }
+
+            const morningSlots = visibleTodaySlots.filter(
+              (s) => (parseTimeToMinutes(s.startTime) ?? 0) < 12 * 60
+            );
+            const afternoonSlots = visibleTodaySlots.filter(
+              (s) => (parseTimeToMinutes(s.startTime) ?? 0) >= 12 * 60
+            );
+
+            const renderSlotCard = (slot) => {
+              const isExtra = Boolean(
+                slot.isExtra || slot.isExtraLecture || slot.specificDate
+              );
+              const winStatus = getSlotTimeWindowStatus(slot, nowClock);
+              const isLive = winStatus === "LIVE_NOW";
+              const isOpenUntilSix = winStatus === "OPEN_UNTIL_6PM";
+              const isOpen = isLive || isOpenUntilSix;
+              const isUpcoming = winStatus === "UPCOMING";
+              const formattedStart = formatTime12Hour(slot.startTime);
+              const formattedEnd = formatTime12Hour(slot.endTime);
+
+              return (
+                <div
+                  key={slot._id || `${slot.dayOfWeek}-${slot.slotIndex}-${slot.subjectCode}`}
+                  className={`scheduled-class-card ${
+                    isExtra ? "is-extra-lecture" : ""
+                  } ${
+                    isOpen ? "is-live-slot" : isUpcoming ? "is-upcoming-slot" : "is-ended-slot"
+                  }`}
+                >
+                  <div className="scheduled-class-info">
+                    <div className="scheduled-class-title">
+                      <span className="slot-time-tag mono">
+                        {formattedStart} – {formattedEnd}
+                      </span>
+                      <strong>{slot.subjectCode}</strong>
+                      <span className="scheduled-meta-pill">
+                        Sem {slot.semester} • Div {slot.division || "ALL"}
+                      </span>
+                      {isExtra && (
+                        <span className="extra-lecture-card-stamp inline-stamp">
+                          ★ EXTRA LECTURE • Today Only
+                        </span>
+                      )}
+                      {isLive ? (
+                        <span className="live-now-badge">
+                          <Radio size={11} />
+                          LIVE NOW
+                        </span>
+                      ) : isOpenUntilSix ? (
+                        <span className="grace-status-pill">
+                          <Clock size={11} />
+                          Open until 6:00 PM
+                        </span>
+                      ) : null}
+                    </div>
+                    <span className="scheduled-class-sub">
+                      {slot.subjectName || "Scheduled Lecture"}
+                      {slot.room ? (
+                        <span className="slot-room-inline">
+                          {" "}
+                          • <MapPin size={11} /> {slot.room}
+                        </span>
+                      ) : null}
+                    </span>
+                  </div>
+
+                  <div className="scheduled-class-actions">
+                    {isOpen ? (
                       <button
                         type="button"
-                        className="btn btn-primary btn-sm"
-                        onClick={() => onStartScheduledClass(card)}
+                        className="btn btn-emerald btn-sm btn-take-attendance"
+                        onClick={() => onStartScheduledClass(slot)}
                       >
                         <Play size={13} />
-                        Start Class
+                        Take Attendance
                       </button>
-                    </div>
+                    ) : isUpcoming ? (
+                      <button
+                        type="button"
+                        className="btn btn-slot-locked btn-sm"
+                        disabled
+                        title={`Locked until ${formattedStart}`}
+                      >
+                        <Lock size={12} />
+                        Starts at {formattedStart}
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        className="btn btn-slot-ended btn-sm"
+                        disabled
+                      >
+                        <Lock size={12} />
+                        Locked (6:00 PM Cutoff)
+                      </button>
+                    )}
                   </div>
-                );
-              })}
-            </div>
-          )}
+                </div>
+              );
+            };
+
+            return (
+              <div className="scheduled-class-list">
+                {morningSlots.map(renderSlotCard)}
+
+                <div className="lunch-break-card">
+                  <Coffee size={15} />
+                  <div>
+                    <strong>{LUNCH_BREAK.title}</strong>
+                    <span>{LUNCH_BREAK.label}</span>
+                  </div>
+                </div>
+
+                {afternoonSlots.map(renderSlotCard)}
+              </div>
+            );
+          })()}
         </div>
       </div>
 
@@ -624,6 +1005,14 @@ export default function Dashboard({
           </div>
         )}
       </div>
+
+      <ExtraLectureModal
+        faculty={faculty}
+        activeSubject={activeSubject}
+        isOpen={extraModalOpen}
+        onClose={() => setExtraModalOpen(false)}
+        onBooked={() => refreshSchedule()}
+      />
     </div>
   );
 }

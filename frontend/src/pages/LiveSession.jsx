@@ -20,6 +20,10 @@ import {
   Edit3,
   Trash2,
   CheckCircle2,
+  Clock,
+  Lock,
+  CalendarDays,
+  ClipboardList,
 } from "lucide-react";
 import {
   deleteAttendanceRecord,
@@ -41,18 +45,38 @@ import {
 import AttendanceTable from "../components/AttendanceTable";
 import CameraFeed from "../components/CameraFeed";
 import StudentHistoryModal from "../components/StudentHistoryModal";
+import { useRealtimeSchedule } from "../context/RealtimeScheduleContext";
+import {
+  formatFullDayDate,
+  formatTime12Hour,
+  getSlotTimeWindowStatus,
+  isSlotForToday,
+  isSlotOpenToday,
+} from "../utils/scheduleSlots";
 
 const SCAN_INTERVAL_MS = 250;
 const BURST_FRAME_COUNT = 50;
 const BURST_DURATION_MS = 1800;
 const BURST_TOP_SHARPEST = 6;
 
-export default function LiveSession({ faculty, activeSubject }) {
+export default function LiveSession({ faculty, activeSubject, onNavigate }) {
   const cameraRef = useRef(null);
   const isScanningRequestInFlight = useRef(false);
   const burstInProgressRef = useRef(false);
+  const autoFinalizingRef = useRef(false);
   const announcedPresentIdsRef = useRef(new Set());
   const notificationTimersRef = useRef(new Map());
+
+  const {
+    now: gateClock,
+    todaySchedule: todayGate,
+    todayFormatted,
+    demoTimeBypass,
+    canLaunchKiosk,
+    isFacultyRole,
+    kioskLocked,
+    refreshSchedule,
+  } = useRealtimeSchedule();
 
   const activeDepartment = activeSubject?.department || faculty?.department || "";
   const activeSemester = activeSubject?.semester ? String(activeSubject.semester) : "";
@@ -78,6 +102,7 @@ export default function LiveSession({ faculty, activeSubject }) {
   const [isScanning, setIsScanning] = useState(false);
   const [loadingAction, setLoadingAction] = useState(false);
   const [togglingId, setTogglingId] = useState(null);
+  const [expiredMidSession, setExpiredMidSession] = useState(false);
   const [resendingId, setResendingId] = useState(null);
   const [errorMsg, setErrorMsg] = useState("");
   const [emailBanner, setEmailBanner] = useState("");
@@ -359,13 +384,19 @@ export default function LiveSession({ faculty, activeSubject }) {
       setFramesSent((prev) => prev + 1);
       setErrorMsg("");
     } catch (err) {
+      const code = err?.response?.data?.code;
+      if (code === "CLASS_WINDOW_ENDED") {
+        setIsScanning(false);
+        setExpiredMidSession(true);
+        void refreshSchedule();
+      }
       setErrorMsg(
         err?.response?.data?.error || err?.message || "Frame scan failed."
       );
     } finally {
       isScanningRequestInFlight.current = false;
     }
-  }, [announceNewPresentStudents, isScanning, session, cameraSource, rtspUrl]);
+  }, [announceNewPresentStudents, isScanning, session, cameraSource, rtspUrl, refreshSchedule]);
 
   const handleCameraReady = useCallback(() => {
     void captureAndScan();
@@ -431,6 +462,7 @@ export default function LiveSession({ faculty, activeSubject }) {
       });
       setActivePanel("roster");
       setIsScanning(true);
+      void refreshSchedule();
     } catch (err) {
       setErrorMsg(
         err?.response?.data?.error || err?.message || "Unable to start session."
@@ -496,6 +528,7 @@ export default function LiveSession({ faculty, activeSubject }) {
           : "Session ended. All students marked present or already notified."
       );
       await fetchShortage();
+      void refreshSchedule();
     } catch (err) {
       setErrorMsg(
         err?.response?.data?.error || err?.message || "Failed to stop session."
@@ -593,6 +626,7 @@ export default function LiveSession({ faculty, activeSubject }) {
         `Removed ${record.name} (${record.studentId}) from session roster.`
       );
       await fetchShortage();
+      void refreshSchedule();
     } catch (err) {
       setErrorMsg(
         err?.response?.data?.error ||
@@ -786,9 +820,67 @@ export default function LiveSession({ faculty, activeSubject }) {
   const rtspReady =
     cameraSource === "webcam" || /^rtsps?:\/\//i.test(rtspUrl.trim());
 
+  const matchingTodaySlots = useMemo(() => {
+    const cleanSub = String(sessionConfig.subjectCode || "").trim().toUpperCase();
+    const cleanSem = Number(sessionConfig.semester);
+    const cleanDiv = String(sessionConfig.division || "ALL").trim().toUpperCase();
+    const cleanDept = String(sessionConfig.department || "").trim().toUpperCase();
+    return (todayGate.slots || []).filter((slot) => {
+      if (!isSlotForToday(slot, gateClock)) return false;
+      if (String(slot.subjectCode || "").toUpperCase() !== cleanSub) return false;
+      if (Number(slot.semester) !== cleanSem) return false;
+      if (cleanDept && String(slot.department || "").toUpperCase() !== cleanDept) return false;
+      const slotDiv = String(slot.division || "ALL").toUpperCase();
+      return slotDiv === "ALL" || cleanDiv === "ALL" || slotDiv === cleanDiv;
+    });
+  }, [todayGate.slots, sessionConfig, gateClock]);
+
+  const hasRecordedTodaySession = useMemo(
+    () => Boolean((todayGate.slots || []).some((s) => s.sessionRecorded)),
+    [todayGate.slots]
+  );
+
+  const activeScheduledSlot = useMemo(
+    () =>
+      matchingTodaySlots.find(
+        (slot) => getSlotTimeWindowStatus(slot, gateClock) === "LIVE_NOW"
+      ) ||
+      matchingTodaySlots.find((slot) => isSlotOpenToday(slot, gateClock)) ||
+      null,
+    [matchingTodaySlots, gateClock]
+  );
+
+  const timeGateAllowed =
+    todayGate.loaded && (demoTimeBypass || Boolean(activeScheduledSlot));
+
+  const isAfterSixPm = gateClock.getHours() * 60 + gateClock.getMinutes() >= 18 * 60;
+
+  // Auto-stop webcam & finalize any active scan immediately when the 1-hour slot window ends
+  useEffect(() => {
+    if (!kioskLocked) {
+      autoFinalizingRef.current = false;
+      return;
+    }
+    if (isScanning) {
+      setIsScanning(false);
+      setExpiredMidSession(true);
+    }
+    if (session?._id && session.status === "ACTIVE" && !autoFinalizingRef.current) {
+      autoFinalizingRef.current = true;
+      endSession(session._id)
+        .then((res) => {
+          if (res?.session) setSession(res.session);
+          if (Array.isArray(res?.roster)) setRoster(res.roster);
+          void refreshSchedule();
+        })
+        .catch(() => {});
+    }
+  }, [kioskLocked, isScanning, session?._id, session?.status, refreshSchedule]);
+
   const canStart =
     !isScanning &&
     !loadingAction &&
+    timeGateAllowed &&
     rtspReady &&
     sessionConfig.subjectCode.trim() &&
     sessionConfig.classroom.trim() &&
@@ -800,10 +892,87 @@ export default function LiveSession({ faculty, activeSubject }) {
       ? 100
       : Math.round((burstStatus.captured / Math.max(1, burstStatus.total)) * 100);
 
+  const formattedTodayStr = todayFormatted || formatFullDayDate(gateClock);
+
+  if (kioskLocked || (todayGate.loaded && isFacultyRole && !canLaunchKiosk)) {
+    return (
+      <div className="page-stack">
+        <div className="page-header space-between wrap-row">
+          <div>
+            <h1>Live Classroom Attendance Session</h1>
+            <p className="subtitle">
+              Timetable-enforced biometric kiosk session guard.
+            </p>
+          </div>
+          <span className="today-date-badge">
+            <CalendarDays size={14} />
+            {formattedTodayStr}
+          </span>
+        </div>
+
+        <div className="card kiosk-locked-card">
+          <div className="kiosk-locked-icon">
+            <Lock size={28} />
+          </div>
+          <h2>
+            {isAfterSixPm || expiredMidSession
+              ? "Daily 6:00 PM Attendance Cutoff Reached — Kiosk Locked"
+              : "Live Kiosk Unavailable Right Now"}
+          </h2>
+          <p className="muted-note">
+            <strong>{formattedTodayStr}</strong> •{" "}
+            {isAfterSixPm || expiredMidSession
+              ? "Attendance for today locked at 6:00 PM. Active streams were finalized cleanly. Request HOD approval in Class Records to unlock edits."
+              : (todayGate.slots || []).length > 0
+                ? `Today's scheduled classes start later (${todayGate.slots
+                    .map(
+                      (s) =>
+                        `${s.subjectCode} starts at ${formatTime12Hour(s.startTime)}`
+                    )
+                    .join(", ")}). Live Kiosk unlocks once a scheduled lecture begins and stays open until 6:00 PM.`
+                : `Not scheduled for ${formattedTodayStr}. Arrange an Extra Lecture or wait for your next scheduled class.`}
+          </p>
+          <div className="kiosk-locked-actions">
+            {hasRecordedTodaySession && (
+              <button
+                type="button"
+                className="btn btn-emerald"
+                onClick={() => onNavigate?.("records")}
+              >
+                <ClipboardList size={15} />
+                Edit Today&apos;s Record in Class Records
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={() => onNavigate?.("dashboard")}
+            >
+              Back to Dashboard
+            </button>
+            <button
+              type="button"
+              className="btn btn-outline"
+              onClick={() => onNavigate?.("timetable")}
+            >
+              View Weekly Timetable
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="page-stack">
-      <div className="page-header space-between">
+      <div className="page-header space-between wrap-row">
         <div>
+          <div className="flex-row wrap-row mb-half">
+            <span className="today-date-badge">
+              <CalendarDays size={13} />
+              {formattedTodayStr}
+            </span>
+          </div>
           <h1>Live Classroom Attendance Session</h1>
           <p className="subtitle">
             Immediate 0ms capture with continuous 250ms non-overlapping polling: marks
@@ -941,6 +1110,82 @@ export default function LiveSession({ faculty, activeSubject }) {
                 required
               />
             </label>
+          </div>
+        )}
+
+        {todayGate.loaded && !isScanning && (
+          <div
+            className={`time-gate-strip ${
+              activeScheduledSlot
+                ? "gate-live"
+                : demoTimeBypass
+                  ? "gate-bypass"
+                  : "gate-locked"
+            }`}
+          >
+            {activeScheduledSlot ? (
+              <>
+                <Radio size={15} />
+                {(activeScheduledSlot.isExtra ||
+                  activeScheduledSlot.isExtraLecture ||
+                  Boolean(activeScheduledSlot.specificDate)) && (
+                  <span className="extra-lecture-card-stamp inline-stamp">
+                    ★ EXTRA LECTURE • Today Only
+                  </span>
+                )}
+                <span>
+                  <strong>
+                    Open until 6:00 PM today ({formattedTodayStr}):
+                  </strong>{" "}
+                  {activeScheduledSlot.subjectCode} (Scheduled{" "}
+                  {formatTime12Hour(activeScheduledSlot.startTime)} –{" "}
+                  {formatTime12Hour(activeScheduledSlot.endTime)}) in{" "}
+                  {activeScheduledSlot.room}
+                </span>
+              </>
+            ) : demoTimeBypass ? (
+              <>
+                <Clock size={15} />
+                <span>
+                  <strong>Demo Time-Lock Bypass ON:</strong> Off-schedule scanning is
+                  unlocked in Institution Settings.
+                </span>
+              </>
+            ) : (
+              <>
+                <Lock size={15} />
+                {!isAfterSixPm &&
+                  matchingTodaySlots.length > 0 &&
+                  (matchingTodaySlots[0].isExtra ||
+                    matchingTodaySlots[0].isExtraLecture ||
+                    Boolean(matchingTodaySlots[0].specificDate)) && (
+                    <span className="extra-lecture-card-stamp inline-stamp">
+                      ★ EXTRA LECTURE • Today Only
+                    </span>
+                  )}
+                <span>
+                  <strong>{formattedTodayStr} • Time-Lock Active:</strong>{" "}
+                  {isAfterSixPm
+                    ? "Attendance for today locked at 6:00 PM. Request HOD approval in Class Records to edit."
+                    : matchingTodaySlots.length > 0
+                      ? `${sessionConfig.subjectCode || "This subject"} starts at ${formatTime12Hour(
+                          matchingTodaySlots[0].startTime
+                        )} on ${formattedTodayStr} (open until 6:00 PM once started).`
+                      : `Locked: ${sessionConfig.subjectCode || "This subject"} has no lecture scheduled on ${formattedTodayStr}.`}
+                </span>
+                {hasRecordedTodaySession && (
+                  <button
+                    type="button"
+                    className="btn btn-outline btn-xs"
+                    style={{ marginLeft: "auto" }}
+                    onClick={() => onNavigate?.("records")}
+                  >
+                    <ClipboardList size={12} />
+                    Edit Today&apos;s Record in Class Records
+                  </button>
+                )}
+              </>
+            )}
           </div>
         )}
 

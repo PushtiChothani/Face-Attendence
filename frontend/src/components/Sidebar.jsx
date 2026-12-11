@@ -1,11 +1,13 @@
-import React, { useEffect, useRef } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   BookOpen,
   Building2,
+  CalendarDays,
   ChevronLeft,
   ChevronRight,
   ClipboardList,
   LayoutDashboard,
+  Lock,
   LogOut,
   Plus,
   ScanFace,
@@ -16,12 +18,20 @@ import {
   X,
 } from "lucide-react";
 import { buildSubjectKey } from "../utils/branding";
+import { useRealtimeSchedule } from "../context/RealtimeScheduleContext";
+import {
+  formatWorkspaceOptionLabel,
+  getCascadingFilterOptions,
+  matchesTermType,
+  sortSubjects,
+} from "../utils/subjects";
 
 const NAV_ITEMS = [
   { id: "dashboard", label: "Dashboard Overview", icon: LayoutDashboard },
   { id: "session", label: "Live Attendance Kiosk", icon: ScanFace },
-  { id: "enroll", label: "Student Registry", icon: Users },
+  { id: "timetable", label: "Timetable", icon: CalendarDays },
   { id: "records", label: "Class Records", icon: ClipboardList },
+  { id: "enroll", label: "Student Registry", icon: Users },
   { id: "alerts", label: "Detention & Alerts", icon: ShieldAlert },
   { id: "settings", label: "Institution Settings", icon: Settings },
 ];
@@ -53,6 +63,96 @@ export default function Sidebar({
   shortageCount = 0,
 }) {
   const closeBtnRef = useRef(null);
+  const stayLoggedInBtnRef = useRef(null);
+  const [showLogoutConfirm, setShowLogoutConfirm] = useState(false);
+  const isHod = String(faculty?.role || "").toUpperCase() === "HOD";
+  const { kioskLocked } = useRealtimeSchedule();
+
+  useEffect(() => {
+    if (!showLogoutConfirm) return undefined;
+    stayLoggedInBtnRef.current?.focus();
+    const handleKey = (e) => {
+      if (e.key === "Escape") {
+        setShowLogoutConfirm(false);
+      }
+    };
+    window.addEventListener("keydown", handleKey);
+    return () => window.removeEventListener("keydown", handleKey);
+  }, [showLogoutConfirm]);
+
+  const [hodCascade, setHodCascade] = useState({
+    termType: "ALL",
+    semester: "",
+    subjectCode: "",
+    division: "",
+  });
+
+  const sortedSubjectCards = useMemo(
+    () => sortSubjects(subjectCards),
+    [subjectCards]
+  );
+
+  const cascadeOptions = useMemo(
+    () =>
+      getCascadingFilterOptions(sortedSubjectCards, {
+        termType: hodCascade.termType,
+        semester: hodCascade.semester,
+        subjectCode: hodCascade.subjectCode,
+      }),
+    [sortedSubjectCards, hodCascade]
+  );
+
+  const visibleWorkspaceSubjects = useMemo(() => {
+    if (!isHod) return sortedSubjectCards;
+    return sortedSubjectCards.filter((card) => {
+      if (!matchesTermType(card.semester, hodCascade.termType)) return false;
+      if (hodCascade.semester && Number(card.semester) !== Number(hodCascade.semester)) {
+        return false;
+      }
+      if (
+        hodCascade.subjectCode &&
+        String(card.subjectCode || "").toUpperCase() !== hodCascade.subjectCode
+      ) {
+        return false;
+      }
+      if (
+        hodCascade.division &&
+        String(card.division || "ALL").toUpperCase() !== hodCascade.division
+      ) {
+        return false;
+      }
+      return true;
+    });
+  }, [isHod, sortedSubjectCards, hodCascade]);
+
+  function applyCascadeFilter(nextCascade) {
+    setHodCascade(nextCascade);
+    const matching = sortedSubjectCards.filter((card) => {
+      if (!matchesTermType(card.semester, nextCascade.termType)) return false;
+      if (nextCascade.semester && Number(card.semester) !== Number(nextCascade.semester)) {
+        return false;
+      }
+      if (
+        nextCascade.subjectCode &&
+        String(card.subjectCode || "").toUpperCase() !== nextCascade.subjectCode
+      ) {
+        return false;
+      }
+      if (
+        nextCascade.division &&
+        String(card.division || "ALL").toUpperCase() !== nextCascade.division
+      ) {
+        return false;
+      }
+      return true;
+    });
+    if (matching.length > 0) {
+      const stillVisible = matching.some((m) => buildSubjectKey(m) === activeKey);
+      if (!stillVisible) {
+        onSelectSubjectKey?.(buildSubjectKey(matching[0]));
+      }
+    }
+  }
 
   useEffect(() => {
     if (!mobileOpen) return undefined;
@@ -149,27 +249,138 @@ export default function Sidebar({
                   Manage
                 </button>
               </div>
-              {subjectCards.length > 0 ? (
-                <div className="sidebar-subject-select-wrap">
-                  <BookOpen size={14} className="sidebar-subject-icon" />
-                  <select
-                    aria-label="Active subject and semester"
-                    className="sidebar-subject-select"
-                    value={activeKey}
-                    onChange={(e) => onSelectSubjectKey(e.target.value)}
-                  >
-                    {subjectCards.map((card) => {
-                      const key = buildSubjectKey(card);
-                      return (
-                        <option key={key} value={key}>
-                          {card.subjectCode} • Sem {card.semester} • Div{" "}
-                          {card.division || "ALL"}
-                          {card.classroom ? ` (${card.classroom})` : ""}
-                        </option>
-                      );
-                    })}
-                  </select>
-                </div>
+              {sortedSubjectCards.length > 0 ? (
+                <>
+                  {isHod && (
+                    <div className="sidebar-hod-cascade">
+                      <div className="sidebar-cascade-row">
+                        <select
+                          aria-label="Workspace Term Type"
+                          className="sidebar-cascade-select"
+                          value={hodCascade.termType}
+                          onChange={(e) => {
+                            const nextTerm = e.target.value;
+                            const nextOpts = getCascadingFilterOptions(sortedSubjectCards, {
+                              termType: nextTerm,
+                            });
+                            const keepSem =
+                              hodCascade.semester &&
+                              nextOpts.semesters.includes(Number(hodCascade.semester))
+                                ? hodCascade.semester
+                                : "";
+                            applyCascadeFilter({
+                              termType: nextTerm,
+                              semester: keepSem,
+                              subjectCode: "",
+                              division: "",
+                            });
+                          }}
+                        >
+                          <option value="ALL">All Terms</option>
+                          <option value="ODD">Odd Sem</option>
+                          <option value="EVEN">Even Sem</option>
+                        </select>
+
+                        <select
+                          aria-label="Workspace Semester"
+                          className="sidebar-cascade-select"
+                          value={hodCascade.semester}
+                          onChange={(e) =>
+                            applyCascadeFilter({
+                              ...hodCascade,
+                              semester: e.target.value,
+                              subjectCode: "",
+                              division: "",
+                            })
+                          }
+                        >
+                          <option value="">All Sem</option>
+                          {cascadeOptions.semesters.map((sem) => (
+                            <option key={sem} value={String(sem)}>
+                              Sem {sem}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      <div className="sidebar-cascade-row">
+                        <select
+                          aria-label="Workspace Subject"
+                          className="sidebar-cascade-select"
+                          value={hodCascade.subjectCode}
+                          onChange={(e) =>
+                            applyCascadeFilter({
+                              ...hodCascade,
+                              subjectCode: e.target.value,
+                              division: "",
+                            })
+                          }
+                        >
+                          <option value="">All Subjects</option>
+                          {cascadeOptions.subjects.map((sub) => (
+                            <option
+                              key={`${sub.semester}::${sub.subjectCode}`}
+                              value={sub.subjectCode}
+                            >
+                              {sub.subjectCode}
+                              {sub.subjectName ? ` — ${sub.subjectName}` : ""}
+                            </option>
+                          ))}
+                        </select>
+
+                        <select
+                          aria-label="Workspace Division"
+                          className="sidebar-cascade-select"
+                          value={hodCascade.division}
+                          onChange={(e) =>
+                            applyCascadeFilter({
+                              ...hodCascade,
+                              division: e.target.value,
+                            })
+                          }
+                        >
+                          <option value="">All Div</option>
+                          {cascadeOptions.divisions.map((div) => (
+                            <option key={div} value={div}>
+                              Div {div}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="sidebar-subject-select-wrap">
+                    <BookOpen size={14} className="sidebar-subject-icon" />
+                    <select
+                      aria-label="Active subject and semester"
+                      className="sidebar-subject-select"
+                      value={
+                        visibleWorkspaceSubjects.some(
+                          (c) => buildSubjectKey(c) === activeKey
+                        )
+                          ? activeKey
+                          : visibleWorkspaceSubjects[0]
+                            ? buildSubjectKey(visibleWorkspaceSubjects[0])
+                            : ""
+                      }
+                      onChange={(e) => onSelectSubjectKey(e.target.value)}
+                    >
+                      {visibleWorkspaceSubjects.length === 0 ? (
+                        <option value="">No matching workspace</option>
+                      ) : (
+                        visibleWorkspaceSubjects.map((card) => {
+                          const key = buildSubjectKey(card);
+                          return (
+                            <option key={key} value={key}>
+                              {formatWorkspaceOptionLabel(card)}
+                            </option>
+                          );
+                        })
+                      )}
+                    </select>
+                  </div>
+                </>
               ) : (
                 <button
                   type="button"
@@ -193,7 +404,7 @@ export default function Sidebar({
               onClick={onOpenProfile}
               title={
                 activeSubject
-                  ? `${activeSubject.subjectCode} • Sem ${activeSubject.semester} • Div ${activeSubject.division || "ALL"}`
+                  ? formatWorkspaceOptionLabel(activeSubject)
                   : "Manage Subjects"
               }
             >
@@ -209,18 +420,35 @@ export default function Sidebar({
             {NAV_ITEMS.map((item) => {
               const Icon = item.icon;
               const isActive = activeTab === item.id;
+              const isSessionLocked = item.id === "session" && kioskLocked;
               return (
                 <li key={item.id}>
                   <button
                     type="button"
-                    className={`sidebar-nav-item ${isActive ? "active" : ""}`}
-                    onClick={() => handleNavClick(item.id)}
+                    className={`sidebar-nav-item ${isActive ? "active" : ""} ${
+                      isSessionLocked ? "is-locked" : ""
+                    }`}
+                    onClick={() => {
+                      if (!isSessionLocked) {
+                        handleNavClick(item.id);
+                      }
+                    }}
+                    disabled={isSessionLocked}
                     aria-current={isActive ? "page" : undefined}
-                    title={collapsed ? item.label : undefined}
+                    title={
+                      isSessionLocked
+                        ? "Available only during your scheduled or extra lecture slot"
+                        : collapsed
+                          ? item.label
+                          : undefined
+                    }
                   >
                     <Icon size={18} className="sidebar-nav-icon" />
                     {!collapsed && (
                       <span className="sidebar-nav-label">{item.label}</span>
+                    )}
+                    {isSessionLocked && !collapsed && (
+                      <Lock size={13} className="sidebar-lock-icon" />
                     )}
                     {item.id === "alerts" && shortageCount > 0 && (
                       <span className="sidebar-badge" aria-label={`${shortageCount} students below 75%`}>
@@ -306,7 +534,7 @@ export default function Sidebar({
                 <button
                   type="button"
                   className="sidebar-icon-btn danger"
-                  onClick={onSignOut}
+                  onClick={() => setShowLogoutConfirm(true)}
                   title="Sign Out"
                   aria-label="Sign Out"
                 >
@@ -317,7 +545,7 @@ export default function Sidebar({
               <button
                 type="button"
                 className="sidebar-icon-btn danger"
-                onClick={onSignOut}
+                onClick={() => setShowLogoutConfirm(true)}
                 title="Sign Out"
                 aria-label="Sign Out"
               >
@@ -327,6 +555,60 @@ export default function Sidebar({
           </div>
         </div>
       </aside>
+
+      {showLogoutConfirm && (
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="confirm-logout-title"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) {
+              setShowLogoutConfirm(false);
+            }
+          }}
+        >
+          <div className="modal-card modal-card-confirm">
+            <div className="confirm-logout-body">
+              <div className="confirm-logout-icon" aria-hidden="true">
+                <LogOut size={22} />
+              </div>
+              <div className="confirm-logout-text">
+                <h2 id="confirm-logout-title" className="modal-title">
+                  Confirm Sign Out
+                </h2>
+                <p>
+                  Are you sure you want to log out of{" "}
+                  <strong>{faculty?.fullName || faculty?.name || "your account"}</strong>?
+                  Any active biometric kiosk session will remain saved.
+                </p>
+              </div>
+            </div>
+
+            <div className="confirm-logout-footer">
+              <button
+                ref={stayLoggedInBtnRef}
+                type="button"
+                className="btn btn-outline"
+                onClick={() => setShowLogoutConfirm(false)}
+                autoFocus
+              >
+                Stay Logged In
+              </button>
+              <button
+                type="button"
+                className="btn btn-rose-danger"
+                onClick={() => {
+                  setShowLogoutConfirm(false);
+                  onSignOut?.();
+                }}
+              >
+                Yes, Log Out
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </>
   );
 }

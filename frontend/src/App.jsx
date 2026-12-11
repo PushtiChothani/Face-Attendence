@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   CheckCircle2,
+  Lock,
   Menu,
   Moon,
   Plus,
@@ -12,6 +13,7 @@ import {
   clearStoredAuth,
   getAttendanceShortage,
   getFacultyProfile,
+  getHodLectureCompliance,
   getStoredAuthToken,
   getStoredFacultyUser,
   setStoredAuth,
@@ -19,6 +21,10 @@ import {
 } from "./api/client";
 import FacultyProfileModal from "./components/FacultyProfileModal";
 import Sidebar from "./components/Sidebar";
+import {
+  RealtimeScheduleProvider,
+  useRealtimeSchedule,
+} from "./context/RealtimeScheduleContext";
 import AttendanceRecords from "./pages/AttendanceRecords";
 import Dashboard from "./pages/Dashboard";
 import DetentionAlerts from "./pages/DetentionAlerts";
@@ -28,6 +34,7 @@ import HodDashboard from "./pages/HodDashboard";
 import InstitutionSettings from "./pages/InstitutionSettings";
 import LiveSession from "./pages/LiveSession";
 import StudentSelfEnroll from "./pages/StudentSelfEnroll";
+import Timetable from "./pages/Timetable";
 import {
   applyAccentTokens,
   applyColorSchemePreference,
@@ -39,16 +46,39 @@ import {
   saveBranding,
   syncDocumentBranding,
 } from "./utils/branding";
+import { sortSubjects } from "./utils/subjects";
 
 const PAGE_TITLES = {
   dashboard: "Dashboard Overview",
   session: "Live Attendance Kiosk",
   enroll: "Student Registry",
+  timetable: "Clash-Free Timetable",
   records: "Class Records",
   alerts: "Detention & Alerts",
   hod: "Department Faculty Directory",
   settings: "Institution Settings",
 };
+
+function TopbarKioskButton({ onOpenKiosk }) {
+  const { kioskLocked } = useRealtimeSchedule();
+
+  return (
+    <button
+      type="button"
+      className={`btn btn-sm ${kioskLocked ? "btn-kiosk-locked" : "btn-primary"}`}
+      onClick={onOpenKiosk}
+      disabled={kioskLocked}
+      title={
+        kioskLocked
+          ? "Available only during your scheduled or extra lecture slot"
+          : "Open Live Attendance Kiosk"
+      }
+    >
+      {kioskLocked ? <Lock size={14} /> : <ScanFace size={14} />}
+      Live Kiosk
+    </button>
+  );
+}
 
 export default function App() {
   const isStudentSelfEnrollRoute =
@@ -69,6 +99,8 @@ export default function App() {
   const [checkingAuth, setCheckingAuth] = useState(() => Boolean(getStoredAuthToken()));
 
   const [selectedSubjectKey, setSelectedSubjectKey] = useState("");
+  const [hodDepartmentSubjects, setHodDepartmentSubjects] = useState([]);
+  const [kioskSubjectOverride, setKioskSubjectOverride] = useState(null);
   const [profileModalOpen, setProfileModalOpen] = useState(false);
   const [profileSaveToast, setProfileSaveToast] = useState("");
   const profileToastTimerRef = useRef(null);
@@ -175,34 +207,88 @@ export default function App() {
 
   const subjectCards = useMemo(() => {
     const raw = Array.isArray(faculty?.subjects) ? faculty.subjects : [];
-    return raw.map((sub) => ({
-      ...sub,
-      department: sub.department || faculty?.department || "",
-      division: sub.division || "ALL",
-      classroom: sub.classroom || "",
-    }));
+    return sortSubjects(
+      raw.map((sub) => ({
+        ...sub,
+        department: sub.department || faculty?.department || "",
+        division: sub.division || "ALL",
+        classroom: sub.classroom || "",
+      }))
+    );
   }, [faculty]);
 
+  // For HODs, also load department-wide subjects so the workspace switcher can cascade Odd/Even across all semesters
   useEffect(() => {
-    if (subjectCards.length === 0) {
+    if (!faculty || String(faculty.role || "").toUpperCase() !== "HOD") {
+      setHodDepartmentSubjects([]);
+      return undefined;
+    }
+    let cancelled = false;
+    getHodLectureCompliance()
+      .then((data) => {
+        if (cancelled) return;
+        const rows = Array.isArray(data?.compliance) ? data.compliance : [];
+        const normalized = rows.map((row) => ({
+          semester: Number(row.semester),
+          department: row.department || faculty.department || "",
+          division: row.division || "ALL",
+          subjectCode: row.subjectCode,
+          subjectName: row.subjectName || "",
+          classroom: row.classroom || "",
+        }));
+        setHodDepartmentSubjects(sortSubjects(normalized));
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [faculty]);
+
+  const workspaceSubjects = useMemo(() => {
+    if (String(faculty?.role || "").toUpperCase() !== "HOD") {
+      return subjectCards;
+    }
+    const merged = new Map();
+    for (const item of [...subjectCards, ...hodDepartmentSubjects]) {
+      const key = buildSubjectKey(item);
+      if (!merged.has(key)) {
+        merged.set(key, item);
+      }
+    }
+    return sortSubjects(Array.from(merged.values()));
+  }, [faculty?.role, subjectCards, hodDepartmentSubjects]);
+
+  useEffect(() => {
+    if (workspaceSubjects.length === 0) {
       setSelectedSubjectKey("");
       return;
     }
-    const stillExists = subjectCards.some(
+    const stillExists = workspaceSubjects.some(
       (s) => buildSubjectKey(s) === selectedSubjectKey
     );
     if (!stillExists) {
-      setSelectedSubjectKey(buildSubjectKey(subjectCards[0]));
+      const fallback = subjectCards[0] || workspaceSubjects[0];
+      setSelectedSubjectKey(buildSubjectKey(fallback));
     }
-  }, [subjectCards, selectedSubjectKey]);
+  }, [workspaceSubjects, subjectCards, selectedSubjectKey]);
 
   const activeSubject = useMemo(() => {
-    if (subjectCards.length === 0) return null;
+    if (kioskSubjectOverride && activeTab === "session") {
+      return kioskSubjectOverride;
+    }
+    if (workspaceSubjects.length === 0) return null;
     return (
-      subjectCards.find((s) => buildSubjectKey(s) === selectedSubjectKey) ||
-      subjectCards[0]
+      workspaceSubjects.find((s) => buildSubjectKey(s) === selectedSubjectKey) ||
+      subjectCards[0] ||
+      workspaceSubjects[0]
     );
-  }, [subjectCards, selectedSubjectKey]);
+  }, [
+    workspaceSubjects,
+    subjectCards,
+    selectedSubjectKey,
+    kioskSubjectOverride,
+    activeTab,
+  ]);
 
   // Keep sidebar shortage badge fresh across active workspace changes
   useEffect(() => {
@@ -263,7 +349,23 @@ export default function App() {
 
   function handleStartScheduledClass(card) {
     if (card) {
-      setSelectedSubjectKey(buildSubjectKey(card));
+      setKioskSubjectOverride({
+        semester: Number(card.semester),
+        department: card.department || faculty?.department || "",
+        division: card.division || "ALL",
+        subjectCode: card.subjectCode,
+        subjectName: card.subjectName || "",
+        classroom: card.classroom || card.room || "",
+      });
+      const matched = subjectCards.find(
+        (s) =>
+          String(s.subjectCode).toUpperCase() ===
+            String(card.subjectCode).toUpperCase() &&
+          Number(s.semester) === Number(card.semester)
+      );
+      if (matched) {
+        setSelectedSubjectKey(buildSubjectKey(matched));
+      }
     }
     setActiveTab("session");
   }
@@ -287,9 +389,10 @@ export default function App() {
   }
 
   return (
-    <div
-      className={`saas-shell ${sidebarCollapsed ? "sidebar-collapsed" : ""}`}
-    >
+    <RealtimeScheduleProvider faculty={faculty}>
+      <div
+        className={`saas-shell ${sidebarCollapsed ? "sidebar-collapsed" : ""}`}
+      >
       <Sidebar
         activeTab={activeTab}
         onSelectTab={setActiveTab}
@@ -299,9 +402,12 @@ export default function App() {
         onCloseMobile={() => setMobileMenuOpen(false)}
         branding={branding}
         faculty={faculty}
-        subjectCards={subjectCards}
+        subjectCards={workspaceSubjects}
         activeSubject={activeSubject}
-        onSelectSubjectKey={setSelectedSubjectKey}
+        onSelectSubjectKey={(key) => {
+          setKioskSubjectOverride(null);
+          setSelectedSubjectKey(key);
+        }}
         onOpenProfile={() => setProfileModalOpen(true)}
         onSignOut={handleSignOut}
         shortageCount={shortageCount}
@@ -334,7 +440,6 @@ export default function App() {
                 <strong>{activeSubject.subjectCode}</strong>
                 <span>
                   Sem {activeSubject.semester} • Div {activeSubject.division || "ALL"}
-                  {activeSubject.classroom ? ` • ${activeSubject.classroom}` : ""}
                 </span>
               </div>
             ) : (
@@ -370,14 +475,7 @@ export default function App() {
             </button>
 
             {activeTab !== "session" && (
-              <button
-                type="button"
-                className="btn btn-primary btn-sm"
-                onClick={() => setActiveTab("session")}
-              >
-                <ScanFace size={14} />
-                Live Kiosk
-              </button>
+              <TopbarKioskButton onOpenKiosk={() => setActiveTab("session")} />
             )}
           </div>
         </header>
@@ -435,12 +533,19 @@ export default function App() {
               faculty={faculty}
               activeSubject={activeSubject}
               onOpenProfile={() => setProfileModalOpen(true)}
+              onNavigate={setActiveTab}
             />
           ) : activeTab === "enroll" ? (
             <EnrollStudent
               faculty={faculty}
               activeSubject={activeSubject}
               onOpenProfile={() => setProfileModalOpen(true)}
+            />
+          ) : activeTab === "timetable" ? (
+            <Timetable
+              faculty={faculty}
+              activeSubject={activeSubject}
+              onLaunchKiosk={handleStartScheduledClass}
             />
           ) : activeTab === "records" ? (
             <AttendanceRecords
@@ -475,6 +580,7 @@ export default function App() {
         onClose={() => setProfileModalOpen(false)}
         onProfileUpdated={handleProfileUpdated}
       />
-    </div>
+      </div>
+    </RealtimeScheduleProvider>
   );
 }

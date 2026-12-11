@@ -134,6 +134,40 @@ export async function toggleHodFacultyStatus(facultyId, isApproved) {
 }
 
 /**
+ * HOD: List post-cutoff attendance edit unlock requests for the HOD's department.
+ */
+export async function getHodEditRequests() {
+  const { data } = await apiClient.get("/hod/edit-requests");
+  return data;
+}
+
+/**
+ * HOD: Approve (1-hr unlock) or reject a faculty attendance edit request.
+ * @param {string} requestId
+ * @param {"APPROVE" | "REJECT"} action
+ */
+export async function reviewHodEditRequest(requestId, action) {
+  const { data } = await apiClient.patch(
+    `/hod/edit-requests/${encodeURIComponent(requestId)}/review`,
+    { action }
+  );
+  return data;
+}
+
+/**
+ * Faculty: Request temporary HOD unlock for a locked session's attendance.
+ * @param {string} sessionId
+ * @param {string} reason
+ */
+export async function requestSessionEdit(sessionId, reason) {
+  const { data } = await apiClient.post(
+    `/sessions/${encodeURIComponent(sessionId)}/request-edit`,
+    { reason }
+  );
+  return data;
+}
+
+/**
  * Enroll or update a student with 3-5 facial images.
  * @param {FormData} formData
  */
@@ -187,6 +221,19 @@ export async function resetStudentFace(studentId, params = {}) {
   const { data } = await apiClient.patch(
     `/students/${encodeURIComponent(studentId)}/reset-face`,
     null,
+    { params }
+  );
+  return data;
+}
+
+/**
+ * Fetch 360° student analytics: full profile, subject-wise breakdown, and chronological session log.
+ * @param {string} id
+ * @param {{ department?: string, semester?: number | string }} [params]
+ */
+export async function getStudentAnalytics(id, params = {}) {
+  const { data } = await apiClient.get(
+    `/students/${encodeURIComponent(id)}/analytics`,
     { params }
   );
   return data;
@@ -310,6 +357,15 @@ export async function getAttendanceShortage(params = {}) {
 }
 
 /**
+ * Fetch low attendance (<75%) & detained risk (<65%) students with subject breakdown.
+ * @param {{ scope?: "subject" | "all", department?: string, semester?: number | string, division?: string, subjectCode?: string }} [params]
+ */
+export async function getDetentionStudents(params = {}) {
+  const { data } = await apiClient.get("/attendance/detention", { params });
+  return data;
+}
+
+/**
  * Send low attendance (<75%) & detention warning email(s) to students and parents.
  * @param {{ studentId?: string, sendAll?: boolean }} payload
  */
@@ -419,6 +475,81 @@ export function getSessionExportUrl(sessionId) {
   const token = getStoredAuthToken();
   const query = token ? `?token=${encodeURIComponent(token)}` : "";
   return `${API_BASE_URL}/sessions/${sessionId}/export${query}`;
+}
+
+/**
+ * Fetch clash-free weekly timetable slots and department faculty options.
+ * @param {{ department?: string, semester?: number | string, division?: string, facultyId?: string, mine?: boolean }} [params]
+ */
+export async function listTimetable(params = {}) {
+  const { data } = await apiClient.get("/timetable", { params });
+  return data;
+}
+
+/**
+ * Fetch logged-in faculty member's published lectures for today (MON-SAT) + completion & demo bypass status.
+ * @param {{ day?: string }} [params]
+ */
+export async function getTodaySchedule(params = {}) {
+  const { data } = await apiClient.get("/timetable/today", { params });
+  return data;
+}
+
+/**
+ * Fetch strictly conflict-free standardized slots & free rooms for a specific YYYY-MM-DD date.
+ */
+export async function getFreeTimetableSlots(params = {}) {
+  const { data } = await apiClient.get("/timetable/free-slots", { params });
+  return data;
+}
+
+/**
+ * Book a same-day clash-free ExtraLecture without modifying the recurring Master Timetable.
+ */
+export async function createExtraLecture(payload) {
+  const { data } = await apiClient.post("/timetable/extra", payload);
+  return data;
+}
+
+/**
+ * HOD: Release / publish department timetable across all faculty portals.
+ * @param {{ department?: string }} [payload]
+ */
+export async function publishTimetable(payload = {}) {
+  const { data } = await apiClient.post("/timetable/publish", payload);
+  return data;
+}
+
+/**
+ * Schedule a new weekly timetable slot (returns 409 Conflict on faculty/batch/room clash).
+ */
+export async function createTimetableSlot(payload) {
+  const { data } = await apiClient.post("/timetable", payload);
+  return data;
+}
+
+/**
+ * Update an existing timetable slot (returns 409 Conflict on clash).
+ */
+export async function updateTimetableSlot(id, payload) {
+  const { data } = await apiClient.patch(`/timetable/${encodeURIComponent(id)}`, payload);
+  return data;
+}
+
+/**
+ * Delete a scheduled timetable slot.
+ */
+export async function deleteTimetableSlot(id) {
+  const { data } = await apiClient.delete(`/timetable/${encodeURIComponent(id)}`);
+  return data;
+}
+
+/**
+ * Cancel/remove a one-off ExtraLecture scheduled by faculty (or HOD).
+ */
+export async function cancelExtraLecture(id) {
+  const { data } = await apiClient.delete(`/timetable/extra/${encodeURIComponent(id)}`);
+  return data;
 }
 
 export default apiClient;

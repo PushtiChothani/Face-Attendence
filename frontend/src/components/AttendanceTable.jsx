@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from "react";
-import { RefreshCw, ShieldAlert, Cpu, Trash2, UserPlus } from "lucide-react";
+import { Lock, RefreshCw, ShieldAlert, Cpu, Trash2, UserPlus } from "lucide-react";
 import StudentAvatar from "./StudentAvatar";
 
 const VOTE_STEPS = [1, 2, 3];
@@ -18,6 +18,7 @@ export default function AttendanceTable({
   enrolledStudents = [],
   onGrantAttendance,
   granting = false,
+  readOnly = false,
 }) {
   const [selectedStudentId, setSelectedStudentId] = useState("");
 
@@ -43,7 +44,7 @@ export default function AttendanceTable({
     setSelectedStudentId("");
   };
 
-  const giveAttendanceBar = onGrantAttendance ? (
+  const giveAttendanceBar = !readOnly && onGrantAttendance ? (
     <form className="give-attendance-bar" onSubmit={handleGrantSubmit}>
       <div className="give-attendance-field">
         <label htmlFor="grant-student-select" className="give-attendance-label">
@@ -208,33 +209,40 @@ export default function AttendanceTable({
                   </span>
                 </td>
                 <td className="text-right">
-                  <div className="table-actions-inline">
-                    <button
-                      type="button"
-                      className="btn btn-outline btn-sm"
-                      onClick={() => onToggle?.(record)}
-                      disabled={isBusy || deletingRecordId === record._id}
-                    >
-                      <RefreshCw size={13} className={isBusy ? "spin" : ""} />
-                      {isBusy
-                        ? "Updating..."
-                        : record.status === "PRESENT"
-                          ? "Mark Absent"
-                          : "Mark Present"}
-                    </button>
-                    {onDeleteRecord && (
+                  {readOnly ? (
+                    <span className="locked-status-pill" title="Class window has ended">
+                      <Lock size={12} />
+                      Locked
+                    </span>
+                  ) : (
+                    <div className="table-actions-inline">
                       <button
                         type="button"
-                        className="icon-btn-danger"
-                        title={`Remove ${record.name} from this session`}
-                        aria-label={`Remove ${record.name} from this session`}
-                        onClick={() => onDeleteRecord(record)}
+                        className="btn btn-outline btn-sm"
+                        onClick={() => onToggle?.(record)}
                         disabled={isBusy || deletingRecordId === record._id}
                       >
-                        <Trash2 size={14} />
+                        <RefreshCw size={13} className={isBusy ? "spin" : ""} />
+                        {isBusy
+                          ? "Updating..."
+                          : record.status === "PRESENT"
+                            ? "Mark Absent"
+                            : "Mark Present"}
                       </button>
-                    )}
-                  </div>
+                      {onDeleteRecord && (
+                        <button
+                          type="button"
+                          className="icon-btn-danger"
+                          title={`Remove ${record.name} from this session`}
+                          aria-label={`Remove ${record.name} from this session`}
+                          onClick={() => onDeleteRecord(record)}
+                          disabled={isBusy || deletingRecordId === record._id}
+                        >
+                          <Trash2 size={14} />
+                        </button>
+                      )}
+                    </div>
+                  )}
                 </td>
               </tr>
             );

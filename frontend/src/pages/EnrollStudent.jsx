@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   Copy,
   Download,
+  Eye,
   FileSpreadsheet,
   RotateCcw,
   Search,
@@ -24,6 +25,7 @@ import {
   resetStudentFace,
 } from "../api/client";
 import StudentAvatar from "../components/StudentAvatar";
+import StudentProfileModal from "../components/StudentProfileModal";
 
 const ANGLE_HINTS = ["Front Facing", "Slight Left", "Slight Right"];
 
@@ -130,6 +132,7 @@ export default function EnrollStudent({ faculty, activeSubject }) {
   const [submitting, setSubmitting] = useState(false);
   const [deletingId, setDeletingId] = useState(null);
   const [resettingId, setResettingId] = useState(null);
+  const [profileStudent, setProfileStudent] = useState(null);
   const [copiedLink, setCopiedLink] = useState(false);
   const [feedback, setFeedback] = useState(null);
   const [students, setStudents] = useState([]);
@@ -946,7 +949,12 @@ export default function EnrollStudent({ faculty, activeSubject }) {
                   const isDeleting = deletingId === targetId;
                   const isFaceReady = Boolean(student.faceEnrolled);
                   return (
-                    <tr key={targetId}>
+                    <tr
+                      key={targetId}
+                      className="clickable-row"
+                      onClick={() => setProfileStudent(student)}
+                      title="Click to inspect 360° student profile & subject breakdown"
+                    >
                       <td className="mono">{student.studentId}</td>
                       <td>
                         <div className="name-with-avatar">
@@ -976,10 +984,25 @@ export default function EnrollStudent({ faculty, activeSubject }) {
                         <div className="table-actions-inline">
                           <button
                             type="button"
+                            className="btn btn-outline btn-sm"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setProfileStudent(student);
+                            }}
+                            title="View 360° student profile & subject-wise attendance"
+                          >
+                            <Eye size={13} />
+                            View Profile &amp; Subjects
+                          </button>
+                          <button
+                            type="button"
                             className={`btn btn-sm ${
                               isFaceReady ? "btn-outline" : "btn-primary"
                             }`}
-                            onClick={() => handleQuickCaptureForStudent(student)}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleQuickCaptureForStudent(student);
+                            }}
                             disabled={isDeleting || resettingId === student.studentId}
                           >
                             <ScanFace size={13} />
@@ -989,7 +1012,10 @@ export default function EnrollStudent({ faculty, activeSubject }) {
                             <button
                               type="button"
                               className="btn btn-warning btn-sm"
-                              onClick={() => handleResetFace(student)}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleResetFace(student);
+                              }}
                               disabled={isDeleting || resettingId === student.studentId}
                               title="Reset face status so student can re-enroll"
                             >
@@ -1002,7 +1028,10 @@ export default function EnrollStudent({ faculty, activeSubject }) {
                           <button
                             type="button"
                             className="btn btn-danger btn-sm"
-                            onClick={() => handleDeleteStudent(student)}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              handleDeleteStudent(student);
+                            }}
                             disabled={isDeleting || resettingId === student.studentId}
                           >
                             <Trash2 size={14} />
@@ -1018,6 +1047,16 @@ export default function EnrollStudent({ faculty, activeSubject }) {
           </div>
         )}
       </div>
+
+      {profileStudent && (
+        <StudentProfileModal
+          studentId={profileStudent.studentId || profileStudent._id}
+          department={profileStudent.department}
+          semester={profileStudent.semester}
+          studentPreview={profileStudent}
+          onClose={() => setProfileStudent(null)}
+        />
+      )}
     </div>
   );
 }

@@ -24,6 +24,7 @@ import {
 } from "lucide-react";
 import {
   deleteAttendanceRecord,
+  getHodEditRequests,
   getHodFacultyDirectory,
   getHodLectureCompliance,
   getSessionDetails,
@@ -31,10 +32,17 @@ import {
   grantAttendance,
   listStudents,
   resendAttendanceEmail,
+  reviewHodEditRequest,
   toggleAttendance,
   toggleHodFacultyStatus,
 } from "../api/client";
 import AttendanceTable from "../components/AttendanceTable";
+import HodCascadingFilters from "../components/HodCascadingFilters";
+import {
+  notifyTimetableSynced,
+  useRealtimeSchedule,
+} from "../context/RealtimeScheduleContext";
+import { matchesTermType, sortSubjects } from "../utils/subjects";
 
 function escapeCsvCell(value) {
   if (value === null || value === undefined) return "";
@@ -105,6 +113,18 @@ export default function HodDashboard({ faculty }) {
   const [statusFilter, setStatusFilter] = useState("ALL");
   const [complianceSearch, setComplianceSearch] = useState("");
   const [complianceFilter, setComplianceFilter] = useState("ALL");
+  const [hodCascade, setHodCascade] = useState({
+    termType: "ALL",
+    semester: "",
+    subjectCode: "",
+    division: "",
+  });
+  const { syncTick } = useRealtimeSchedule();
+  const [editRequestsData, setEditRequestsData] = useState({
+    summary: { total: 0, pendingCount: 0, approvedCount: 0, rejectedCount: 0 },
+    requests: [],
+  });
+  const [reviewingReqId, setReviewingReqId] = useState(null);
   const [togglingId, setTogglingId] = useState(null);
 
   // Faculty Full Audit Modal state
@@ -125,10 +145,24 @@ export default function HodDashboard({ faculty }) {
     setLoading(true);
     setErrorMsg("");
     try {
-      const [dirRes, compRes] = await Promise.all([
+      const [dirRes, compRes, editReqRes] = await Promise.all([
         getHodFacultyDirectory(),
         getHodLectureCompliance(),
+        getHodEditRequests().catch(() => ({
+          summary: { total: 0, pendingCount: 0, approvedCount: 0, rejectedCount: 0 },
+          requests: [],
+        })),
       ]);
+
+      setEditRequestsData({
+        summary: editReqRes?.summary || {
+          total: 0,
+          pendingCount: 0,
+          approvedCount: 0,
+          rejectedCount: 0,
+        },
+        requests: Array.isArray(editReqRes?.requests) ? editReqRes.requests : [],
+      });
 
       const nextFacultyList = Array.isArray(dirRes?.faculty) ? dirRes.faculty : [];
       setDirectory({
@@ -171,7 +205,57 @@ export default function HodDashboard({ faculty }) {
 
   useEffect(() => {
     loadDirectory();
-  }, [loadDirectory]);
+  }, [loadDirectory, syncTick]);
+
+  async function handleReviewEditRequest(reqItem, action) {
+    setReviewingReqId(reqItem._id);
+    setErrorMsg("");
+    setBannerMsg("");
+    try {
+      const res = await reviewHodEditRequest(reqItem._id, action);
+      setBannerMsg(
+        res?.message ||
+          `Edit request ${action === "APPROVE" ? "approved for 1 hour" : "rejected"}.`
+      );
+      notifyTimetableSynced();
+      await loadDirectory();
+    } catch (err) {
+      setErrorMsg(
+        err?.response?.data?.error ||
+          err?.message ||
+          "Failed to update edit unlock request."
+      );
+    } finally {
+      setReviewingReqId(null);
+    }
+  }
+
+  const hasCascadeFilter = Boolean(
+    hodCascade.termType !== "ALL" ||
+      hodCascade.semester ||
+      hodCascade.subjectCode ||
+      hodCascade.division
+  );
+
+  function matchesHodCascade(sub) {
+    if (!matchesTermType(sub.semester, hodCascade.termType)) return false;
+    if (hodCascade.semester && Number(sub.semester) !== Number(hodCascade.semester)) {
+      return false;
+    }
+    if (
+      hodCascade.subjectCode &&
+      String(sub.subjectCode || "").toUpperCase() !== hodCascade.subjectCode
+    ) {
+      return false;
+    }
+    if (
+      hodCascade.division &&
+      String(sub.division || "ALL").toUpperCase() !== hodCascade.division
+    ) {
+      return false;
+    }
+    return true;
+  }
 
   const filteredFaculty = useMemo(() => {
     const query = searchQuery.trim().toLowerCase();
@@ -179,6 +263,10 @@ export default function HodDashboard({ faculty }) {
       const isApproved = member.isApproved !== false;
       if (statusFilter === "ACTIVE" && !isApproved) return false;
       if (statusFilter === "SUSPENDED" && isApproved) return false;
+      if (hasCascadeFilter) {
+        const subs = Array.isArray(member.subjects) ? member.subjects : [];
+        if (!subs.some(matchesHodCascade)) return false;
+      }
       if (!query) return true;
 
       const subjectMatch = Array.isArray(member.subjects)
@@ -197,14 +285,15 @@ export default function HodDashboard({ faculty }) {
         subjectMatch
       );
     });
-  }, [directory.faculty, searchQuery, statusFilter]);
+  }, [directory.faculty, searchQuery, statusFilter, hodCascade, hasCascadeFilter]);
 
   const filteredCompliance = useMemo(() => {
     const query = complianceSearch.trim().toLowerCase();
-    return complianceData.compliance.filter((row) => {
+    const matched = complianceData.compliance.filter((row) => {
       if (complianceFilter !== "ALL" && row.status !== complianceFilter) {
         return false;
       }
+      if (!matchesHodCascade(row)) return false;
       if (!query) return true;
       return (
         String(row.subjectCode || "").toLowerCase().includes(query) ||
@@ -213,7 +302,8 @@ export default function HodDashboard({ faculty }) {
         String(row.facultyId || "").toLowerCase().includes(query)
       );
     });
-  }, [complianceData.compliance, complianceSearch, complianceFilter]);
+    return sortSubjects(matched);
+  }, [complianceData.compliance, complianceSearch, complianceFilter, hodCascade]);
 
   async function handleViewSessionAttendance(sessionId) {
     if (!sessionId) return;
@@ -606,6 +696,146 @@ export default function HodDashboard({ faculty }) {
         </div>
       </div>
 
+      {/* HOD Cascading Academic Scope Filter: Odd/Even Term -> Semester -> Subject -> Division */}
+      <div className="card">
+        <div className="card-header space-between">
+          <div className="flex-row">
+            <BookOpen size={17} />
+            <h2>Academic Hierarchy Filter (Term → Semester → Subject → Division)</h2>
+          </div>
+          {hasCascadeFilter && (
+            <button
+              type="button"
+              className="btn btn-outline btn-sm"
+              onClick={() =>
+                setHodCascade({
+                  termType: "ALL",
+                  semester: "",
+                  subjectCode: "",
+                  division: "",
+                })
+              }
+            >
+              Reset Scope
+            </button>
+          )}
+        </div>
+        <HodCascadingFilters
+          subjects={complianceData.compliance}
+          value={hodCascade}
+          onChange={setHodCascade}
+        />
+      </div>
+
+      {/* Attendance Edit Requests Queue (Post-6 PM HOD Approval) */}
+      <div className="card">
+        <div className="card-header space-between wrap-row">
+          <div className="flex-row">
+            <Clock size={18} />
+            <h2>
+              Attendance Edit Requests ({editRequestsData.summary.pendingCount} Pending)
+            </h2>
+          </div>
+          <span className="hint-pill">
+            Approvals grant a 1-hour temporary edit unlock
+          </span>
+        </div>
+
+        {editRequestsData.requests.length === 0 ? (
+          <div className="empty-state">
+            <p>No post-6:00 PM attendance edit unlock requests submitted yet.</p>
+          </div>
+        ) : (
+          <div className="table-wrapper">
+            <table className="attendance-table">
+              <thead>
+                <tr>
+                  <th>Faculty</th>
+                  <th>Subject &amp; Batch</th>
+                  <th>Lecture Date</th>
+                  <th>Reason</th>
+                  <th>Status</th>
+                  <th className="text-right">Decision</th>
+                </tr>
+              </thead>
+              <tbody>
+                {editRequestsData.requests.map((reqItem) => {
+                  const isPending = reqItem.status === "PENDING";
+                  const isBusy = reviewingReqId === reqItem._id;
+                  return (
+                    <tr key={reqItem._id}>
+                      <td>
+                        <div className="font-medium">{reqItem.facultyName || reqItem.facultyId}</div>
+                        <span className="muted-note mono">{reqItem.facultyId}</span>
+                      </td>
+                      <td>
+                        <span className="mono font-medium">{reqItem.subjectCode}</span>
+                        <span className="muted-note">
+                          {" "}
+                          • Sem {reqItem.semester} Div {reqItem.division || "ALL"}
+                        </span>
+                      </td>
+                      <td className="mono">{reqItem.lectureDate || "—"}</td>
+                      <td style={{ maxWidth: 280 }}>{reqItem.reason}</td>
+                      <td>
+                        <span
+                          className={`risk-pill ${
+                            reqItem.status === "APPROVED"
+                              ? "badge-success"
+                              : reqItem.status === "REJECTED"
+                                ? "badge-danger"
+                                : "badge-warning"
+                          }`}
+                        >
+                          {reqItem.status}
+                        </span>
+                        {reqItem.status === "APPROVED" && reqItem.approvedUntil && (
+                          <div className="muted-note">
+                            Until {formatDateTime(reqItem.approvedUntil)}
+                          </div>
+                        )}
+                      </td>
+                      <td className="text-right">
+                        {isPending ? (
+                          <div className="table-actions-inline">
+                            <button
+                              type="button"
+                              className="btn btn-emerald btn-sm"
+                              onClick={() =>
+                                handleReviewEditRequest(reqItem, "APPROVE")
+                              }
+                              disabled={isBusy}
+                            >
+                              <CheckCircle2 size={13} />
+                              {isBusy ? "Saving..." : "Approve (1-Hr Unlock)"}
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-danger btn-sm"
+                              onClick={() =>
+                                handleReviewEditRequest(reqItem, "REJECT")
+                              }
+                              disabled={isBusy}
+                            >
+                              <X size={13} />
+                              Reject
+                            </button>
+                          </div>
+                        ) : (
+                          <span className="muted-note">
+                            Reviewed {formatDateTime(reqItem.reviewedAt)}
+                          </span>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+
       {/* Lecture & Attendance Compliance Tracker */}
       <div className="card">
         <div className="card-header space-between">
@@ -695,7 +925,6 @@ export default function HodDashboard({ faculty }) {
                         </div>
                         <span className="muted-note">
                           {row.subjectName || "Assigned Subject"}
-                          {row.classroom ? ` • Room ${row.classroom}` : ""}
                         </span>
                       </td>
                       <td>
@@ -877,12 +1106,12 @@ export default function HodDashboard({ faculty }) {
                         {Array.isArray(member.subjects) &&
                         member.subjects.length > 0 ? (
                           <div className="subject-pills">
-                            {member.subjects.map((sub, idx) => (
+                            {sortSubjects(member.subjects).map((sub, idx) => (
                               <span
                                 key={`${sub.subjectCode}-${sub.semester}-${idx}`}
                                 className="subject-pill mono"
                               >
-                                {sub.subjectCode} • S{sub.semester} •{" "}
+                                Sem {sub.semester} • {sub.subjectCode} • Div{" "}
                                 {sub.division || "ALL"}
                               </span>
                             ))}
