@@ -1,17 +1,21 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import {
+  BellRing,
   Building2,
   Check,
   CheckCircle2,
+  Clock,
   ImagePlus,
   Monitor,
   Moon,
   Palette,
   RotateCcw,
+  Save,
   ScanFace,
   Sun,
   UserCog,
 } from "lucide-react";
+import { getAlertSettings, updateAlertSettings } from "../api/client";
 import {
   ACCENT_PRESETS,
   DEFAULT_BRANDING,
@@ -35,6 +39,63 @@ export default function InstitutionSettings({
   });
   const [savedBanner, setSavedBanner] = useState("");
   const [logoError, setLogoError] = useState("");
+
+  const [alertSchedule, setAlertSchedule] = useState({
+    dispatchTime: "17:30",
+    enabled: true,
+    lastAutoDispatchDate: "",
+  });
+  const [loadingAlertSchedule, setLoadingAlertSchedule] = useState(true);
+  const [savingAlertSchedule, setSavingAlertSchedule] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    getAlertSettings()
+      .then((data) => {
+        if (cancelled) return;
+        setAlertSchedule({
+          dispatchTime: data?.dispatchTime || "17:30",
+          enabled: data?.enabled !== false,
+          lastAutoDispatchDate: data?.lastAutoDispatchDate || "",
+        });
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!cancelled) setLoadingAlertSchedule(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  async function handleSaveAlertSchedule(e) {
+    e.preventDefault();
+    setSavingAlertSchedule(true);
+    setLogoError("");
+    setSavedBanner("");
+    try {
+      const data = await updateAlertSettings({
+        dispatchTime: alertSchedule.dispatchTime,
+        enabled: alertSchedule.enabled,
+      });
+      setAlertSchedule({
+        dispatchTime: data?.dispatchTime || alertSchedule.dispatchTime,
+        enabled: data?.enabled !== false,
+        lastAutoDispatchDate: data?.lastAutoDispatchDate || "",
+      });
+      setSavedBanner(
+        data?.message || "End-of-day parent alert schedule updated."
+      );
+    } catch (err) {
+      setLogoError(
+        err?.response?.data?.error ||
+          err?.message ||
+          "Failed to update parent alert schedule."
+      );
+    } finally {
+      setSavingAlertSchedule(false);
+    }
+  }
 
   function handleLogoFileChange(e) {
     const file = e.target.files?.[0];
@@ -237,6 +298,72 @@ export default function InstitutionSettings({
         </form>
 
         <div className="page-stack">
+          <div className="card">
+            <div className="card-header">
+              <BellRing size={18} />
+              <h2>Automated End-of-Day Parent Alerts</h2>
+            </div>
+            <p className="muted-note mb-1">
+              Absentee notifications are consolidated into a single daily summary email per student after college hours—never during live camera tests.
+            </p>
+            <form className="auth-form" onSubmit={handleSaveAlertSchedule}>
+              <label className="schedule-toggle-row">
+                <div>
+                  <strong>Enable Automated End-of-Day Parent Emails</strong>
+                  <span className="muted-note">
+                    Automatically dispatch one daily consolidated digest per absent student.
+                  </span>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={alertSchedule.enabled}
+                  onChange={(e) =>
+                    setAlertSchedule((prev) => ({
+                      ...prev,
+                      enabled: e.target.checked,
+                    }))
+                  }
+                  disabled={loadingAlertSchedule}
+                />
+              </label>
+
+              <label className="field">
+                <span className="flex-row">
+                  <Clock size={14} />
+                  Parent Alert Dispatch Time (After College Hours)
+                </span>
+                <input
+                  type="time"
+                  value={alertSchedule.dispatchTime}
+                  onChange={(e) =>
+                    setAlertSchedule((prev) => ({
+                      ...prev,
+                      dispatchTime: e.target.value,
+                    }))
+                  }
+                  disabled={loadingAlertSchedule || !alertSchedule.enabled}
+                  required
+                />
+              </label>
+
+              <div className="modal-footer-actions">
+                {alertSchedule.lastAutoDispatchDate && (
+                  <span className="muted-note" style={{ marginRight: "auto" }}>
+                    Last auto-dispatch: {alertSchedule.lastAutoDispatchDate}
+                  </span>
+                )}
+                <button
+                  type="submit"
+                  className="btn btn-primary btn-sm"
+                  disabled={loadingAlertSchedule || savingAlertSchedule}
+                >
+                  <Save size={14} />
+                  {savingAlertSchedule ? "Saving Schedule..." : "Save Alert Schedule"}
+                </button>
+              </div>
+            </form>
+          </div>
+
           <div className="card">
             <div className="card-header">
               <Palette size={18} />

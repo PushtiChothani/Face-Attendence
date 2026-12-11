@@ -322,6 +322,32 @@ export async function sendDetentionWarning(payload) {
 }
 
 /**
+ * Fetch End-of-Day parent alert schedule settings.
+ */
+export async function getAlertSettings() {
+  const { data } = await apiClient.get("/analytics/alert-settings");
+  return data;
+}
+
+/**
+ * Update End-of-Day parent alert schedule settings.
+ * @param {{ dispatchTime?: string, enabled?: boolean }} payload
+ */
+export async function updateAlertSettings(payload) {
+  const { data } = await apiClient.put("/analytics/alert-settings", payload);
+  return data;
+}
+
+/**
+ * Manually dispatch today's consolidated daily absentee summary emails.
+ * @param {{ forceOverride?: boolean }} [payload]
+ */
+export async function dispatchDailyAlerts(payload = {}) {
+  const { data } = await apiClient.post("/analytics/dispatch-daily-alerts", payload);
+  return data;
+}
+
+/**
  * Manually toggle or set a student's attendance record (FACULTY_OVERRIDE).
  * @param {string} recordId
  * @param {"PRESENT" | "ABSENT"} [status]

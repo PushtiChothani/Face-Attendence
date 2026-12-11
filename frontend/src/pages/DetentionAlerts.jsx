@@ -2,15 +2,19 @@ import React, { useCallback, useEffect, useState } from "react";
 import {
   AlertCircle,
   AlertTriangle,
+  CalendarClock,
   CheckCircle2,
   Edit3,
   Mail,
   RefreshCw,
+  Send,
   ShieldAlert,
   Trash2,
 } from "lucide-react";
 import {
   deleteStudent,
+  dispatchDailyAlerts,
+  getAlertSettings,
   getAttendanceShortage,
   sendDetentionWarning,
 } from "../api/client";
@@ -40,6 +44,25 @@ export default function DetentionAlerts({
   const [warnedStudentIds, setWarnedStudentIds] = useState(() => new Set());
   const [editingStudent, setEditingStudent] = useState(null);
   const [deletingStudentId, setDeletingStudentId] = useState(null);
+  const [dispatchingDaily, setDispatchingDaily] = useState(false);
+  const [forceOverrideDaily, setForceOverrideDaily] = useState(false);
+  const [alertSchedule, setAlertSchedule] = useState({
+    dispatchTime: "17:30",
+    enabled: true,
+    lastAutoDispatchDate: "",
+  });
+
+  useEffect(() => {
+    getAlertSettings()
+      .then((data) => {
+        setAlertSchedule({
+          dispatchTime: data?.dispatchTime || "17:30",
+          enabled: data?.enabled !== false,
+          lastAutoDispatchDate: data?.lastAutoDispatchDate || "",
+        });
+      })
+      .catch(() => {});
+  }, []);
 
   const fetchShortage = useCallback(async () => {
     setLoading(true);
@@ -174,6 +197,44 @@ export default function DetentionAlerts({
     }
   }
 
+  async function handleDispatchDailyConsolidated() {
+    const confirmText = forceOverrideDaily
+      ? "Bypass today's once-per-day lock and send consolidated absentee summary emails for all completed sessions today?"
+      : "Dispatch today's consolidated daily absentee summary email to parents of students absent in completed sessions? (Students already notified today will be skipped.)";
+    if (!window.confirm(confirmText)) return;
+
+    setDispatchingDaily(true);
+    setErrorMsg("");
+    setBannerMsg("");
+    try {
+      const data = await dispatchDailyAlerts({
+        forceOverride: forceOverrideDaily,
+      });
+      setBannerMsg(
+        data?.message ||
+          `Consolidated daily digest completed: ${data?.sentCount ?? 0} sent, ${
+            data?.skippedAlreadySentCount ?? 0
+          } skipped.`
+      );
+      if (data?.failedCount > 0) {
+        const firstFail = (data.results || []).find((r) => !r.sent && !r.skipped);
+        if (firstFail?.reason) {
+          setErrorMsg(
+            `${data.failedCount} email(s) could not be delivered: ${firstFail.reason}`
+          );
+        }
+      }
+    } catch (err) {
+      setErrorMsg(
+        err?.response?.data?.error ||
+          err?.message ||
+          "Failed to dispatch today's consolidated alerts."
+      );
+    } finally {
+      setDispatchingDaily(false);
+    }
+  }
+
   return (
     <div className="page-stack">
       <div className="page-header space-between">
@@ -241,6 +302,49 @@ export default function DetentionAlerts({
         </div>
       )}
 
+      <div className="card daily-digest-card">
+        <div className="card-header space-between">
+          <div>
+            <h2 className="flex-row">
+              <CalendarClock size={18} />
+              End-of-Day Consolidated Parent Digest
+            </h2>
+            <p className="muted-note">
+              {alertSchedule.enabled
+                ? `Automated daily dispatch is ON — runs once daily after ${alertSchedule.dispatchTime} with strict once-per-day deduplication per student.`
+                : "Automated daily dispatch is currently OFF (configurable in Institution Settings)."}
+            </p>
+          </div>
+
+          <div className="digest-actions">
+            <label className="digest-override-check">
+              <input
+                type="checkbox"
+                checked={forceOverrideDaily}
+                onChange={(e) => setForceOverrideDaily(e.target.checked)}
+                disabled={dispatchingDaily}
+              />
+              <span>Override once-per-day lock</span>
+            </label>
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={handleDispatchDailyConsolidated}
+              disabled={dispatchingDaily}
+            >
+              {dispatchingDaily ? (
+                <RefreshCw size={15} className="spin" />
+              ) : (
+                <Send size={15} />
+              )}
+              {dispatchingDaily
+                ? "Dispatching Digest..."
+                : "Dispatch Today's Consolidated Alerts Now"}
+            </button>
+          </div>
+        </div>
+      </div>
+
       <div className="card">
         <div className="card-header space-between">
           <div className="flex-row">
@@ -283,7 +387,45 @@ export default function DetentionAlerts({
                     isSending ||
                     warningAll;
 
-                  return (
+                  async function handleDispatchDailyConsolidated() {
+    const confirmText = forceOverrideDaily
+      ? "Bypass today's once-per-day lock and send consolidated absentee summary emails for all completed sessions today?"
+      : "Dispatch today's consolidated daily absentee summary email to parents of students absent in completed sessions? (Students already notified today will be skipped.)";
+    if (!window.confirm(confirmText)) return;
+
+    setDispatchingDaily(true);
+    setErrorMsg("");
+    setBannerMsg("");
+    try {
+      const data = await dispatchDailyAlerts({
+        forceOverride: forceOverrideDaily,
+      });
+      setBannerMsg(
+        data?.message ||
+          `Consolidated daily digest completed: ${data?.sentCount ?? 0} sent, ${
+            data?.skippedAlreadySentCount ?? 0
+          } skipped.`
+      );
+      if (data?.failedCount > 0) {
+        const firstFail = (data.results || []).find((r) => !r.sent && !r.skipped);
+        if (firstFail?.reason) {
+          setErrorMsg(
+            `${data.failedCount} email(s) could not be delivered: ${firstFail.reason}`
+          );
+        }
+      }
+    } catch (err) {
+      setErrorMsg(
+        err?.response?.data?.error ||
+          err?.message ||
+          "Failed to dispatch today's consolidated alerts."
+      );
+    } finally {
+      setDispatchingDaily(false);
+    }
+  }
+
+  return (
                     <tr key={student.studentId}>
                       <td className="mono">{student.studentId}</td>
                       <td className="font-medium">{student.name}</td>
