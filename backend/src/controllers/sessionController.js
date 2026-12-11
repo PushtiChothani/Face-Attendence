@@ -2,6 +2,7 @@ const { Readable } = require("stream");
 const axios = require("axios");
 const mongoose = require("mongoose");
 const Attendance = require("../models/Attendance");
+const Faculty = require("../models/Faculty");
 const Session = require("../models/Session");
 const Student = require("../models/Student");
 const { dispatchAbsenteeAlertForRecord } = require("./attendanceController");
@@ -139,14 +140,25 @@ async function startSession(req, res, next) {
   }
 }
 
+function getSessionAccessScope(req) {
+  const facultyId = String(req.faculty?.universityId || "").trim().toUpperCase();
+  const isHod = String(req.faculty?.role || "FACULTY").toUpperCase() === "HOD";
+  const department = String(req.faculty?.department || "").trim().toUpperCase();
+  return { facultyId, isHod, department };
+}
+
 /**
  * GET /api/sessions
- * List authenticated faculty's private sessions newest-first with optional filters.
+ * List authenticated faculty's private sessions (or all department sessions for HOD) newest-first.
  */
 async function listSessions(req, res, next) {
   try {
-    const facultyId = req.faculty.universityId;
-    const filter = { facultyId };
+    const { facultyId, isHod, department } = getSessionAccessScope(req);
+    const filter = isHod ? { department } : { facultyId };
+
+    if (isHod && req.query.facultyId && String(req.query.facultyId).trim() !== "") {
+      filter.facultyId = String(req.query.facultyId).trim().toUpperCase();
+    }
 
     if (req.query.subjectCode && String(req.query.subjectCode).trim() !== "") {
       filter.subjectCode = String(req.query.subjectCode).trim().toUpperCase();
@@ -156,7 +168,7 @@ async function listSessions(req, res, next) {
         $regex: new RegExp(`^${escapeRegex(String(req.query.classroom).trim())}$`, "i"),
       };
     }
-    if (req.query.department && String(req.query.department).trim() !== "") {
+    if (!isHod && req.query.department && String(req.query.department).trim() !== "") {
       filter.department = String(req.query.department).trim().toUpperCase();
     }
     if (req.query.semester !== undefined && String(req.query.semester).trim() !== "") {
@@ -179,8 +191,12 @@ async function listSessions(req, res, next) {
     }
 
     const sessionIds = sessions.map((s) => s._id);
+    const attendanceMatch = isHod
+      ? { sessionId: { $in: sessionIds } }
+      : { sessionId: { $in: sessionIds }, facultyId };
+
     const statsRows = await Attendance.aggregate([
-      { $match: { sessionId: { $in: sessionIds }, facultyId } },
+      { $match: attendanceMatch },
       {
         $group: {
           _id: "$sessionId",
@@ -197,6 +213,18 @@ async function listSessions(req, res, next) {
 
     const statsMap = new Map(statsRows.map((row) => [row._id.toString(), row]));
 
+    const sessionFacultyIds = Array.from(
+      new Set(sessions.map((s) => String(s.facultyId || "").toUpperCase()).filter(Boolean))
+    );
+    const facultyDocs = sessionFacultyIds.length
+      ? await Faculty.find({ universityId: { $in: sessionFacultyIds } })
+          .select("universityId fullName email phone designation role")
+          .lean()
+      : [];
+    const facultyMap = new Map(
+      facultyDocs.map((f) => [String(f.universityId || "").toUpperCase(), f])
+    );
+
     const enrichedSessions = sessions.map((session) => {
       const stats = statsMap.get(session._id.toString()) || {
         totalStudents: 0,
@@ -207,8 +235,26 @@ async function listSessions(req, res, next) {
         stats.totalStudents > 0
           ? Number(((stats.presentCount / stats.totalStudents) * 100).toFixed(1))
           : 0;
+      const prof = facultyMap.get(String(session.facultyId || "").toUpperCase()) || null;
       return {
         ...session,
+        faculty: prof
+          ? {
+              universityId: prof.universityId,
+              fullName: prof.fullName,
+              email: prof.email,
+              phone: prof.phone || "",
+              designation: prof.designation || "Assistant Professor",
+              role: prof.role || "FACULTY",
+            }
+          : {
+              universityId: session.facultyId,
+              fullName: session.facultyId,
+              email: "",
+              phone: "",
+              designation: "",
+              role: "FACULTY",
+            },
         totalStudents: stats.totalStudents,
         presentCount: stats.presentCount,
         absentCount: stats.absentCount,
@@ -227,23 +273,31 @@ async function listSessions(req, res, next) {
  */
 async function getSessionDetails(req, res, next) {
   try {
-    const facultyId = req.faculty.universityId;
+    const { facultyId, isHod, department } = getSessionAccessScope(req);
     const { id } = req.params;
     if (!mongoose.Types.ObjectId.isValid(id)) {
       return res.status(400).json({ error: "Invalid session ID." });
     }
 
-    const session = await Session.findOne({ _id: id, facultyId }).lean();
+    const sessionQuery = isHod ? { _id: id, department } : { _id: id, facultyId };
+    const session = await Session.findOne(sessionQuery).lean();
     if (!session) {
       return res.status(404).json({ error: "Session not found." });
     }
 
-    const roster = await Attendance.find({ sessionId: session._id, facultyId })
-      .select(
-        "facultyId semester division subjectCode sessionId studentId name photoUrl status framesMatched confidence markedBy absentEmailSent absentEmailSentAt createdAt updatedAt"
+    const [roster, prof] = await Promise.all([
+      Attendance.find(
+        isHod ? { sessionId: session._id } : { sessionId: session._id, facultyId }
       )
-      .sort({ studentId: 1 })
-      .lean();
+        .select(
+          "facultyId semester division subjectCode sessionId studentId name photoUrl status framesMatched confidence markedBy absentEmailSent absentEmailSentAt createdAt updatedAt"
+        )
+        .sort({ studentId: 1 })
+        .lean(),
+      Faculty.findOne({ universityId: session.facultyId })
+        .select("universityId fullName email phone designation role")
+        .lean(),
+    ]);
 
     const totalStudents = roster.length;
     const presentCount = roster.filter((r) => r.status === "PRESENT").length;
@@ -254,8 +308,28 @@ async function getSessionDetails(req, res, next) {
         : 0;
 
     return res.json({
-      session,
+      session: {
+        ...session,
+        faculty: prof
+          ? {
+              universityId: prof.universityId,
+              fullName: prof.fullName,
+              email: prof.email,
+              phone: prof.phone || "",
+              designation: prof.designation || "Assistant Professor",
+              role: prof.role || "FACULTY",
+            }
+          : {
+              universityId: session.facultyId,
+              fullName: session.facultyId,
+              email: "",
+              phone: "",
+              designation: "",
+              role: "FACULTY",
+            },
+      },
       roster,
+      records: roster,
       summary: {
         totalStudents,
         presentCount,
@@ -273,22 +347,53 @@ async function getSessionDetails(req, res, next) {
  */
 async function getSessionById(req, res, next) {
   try {
-    const facultyId = req.faculty.universityId;
+    const { facultyId, isHod, department } = getSessionAccessScope(req);
     const { id } = req.params;
     if (!mongoose.Types.ObjectId.isValid(id)) {
       return res.status(400).json({ error: "Invalid session ID." });
     }
 
-    const session = await Session.findOne({ _id: id, facultyId });
+    const sessionQuery = isHod ? { _id: id, department } : { _id: id, facultyId };
+    const session = await Session.findOne(sessionQuery).lean();
     if (!session) {
       return res.status(404).json({ error: "Session not found." });
     }
 
-    const roster = await Attendance.find({
-      sessionId: session._id,
-      facultyId,
-    }).sort({ studentId: 1 });
-    return res.json({ session, roster });
+    const [roster, prof] = await Promise.all([
+      Attendance.find(
+        isHod ? { sessionId: session._id } : { sessionId: session._id, facultyId }
+      )
+        .sort({ studentId: 1 })
+        .lean(),
+      Faculty.findOne({ universityId: session.facultyId })
+        .select("universityId fullName email phone designation role")
+        .lean(),
+    ]);
+
+    return res.json({
+      session: {
+        ...session,
+        faculty: prof
+          ? {
+              universityId: prof.universityId,
+              fullName: prof.fullName,
+              email: prof.email,
+              phone: prof.phone || "",
+              designation: prof.designation || "Assistant Professor",
+              role: prof.role || "FACULTY",
+            }
+          : {
+              universityId: session.facultyId,
+              fullName: session.facultyId,
+              email: "",
+              phone: "",
+              designation: "",
+              role: "FACULTY",
+            },
+      },
+      roster,
+      records: roster,
+    });
   } catch (err) {
     return next(err);
   }
@@ -418,22 +523,23 @@ async function endSession(req, res, next) {
  */
 async function deleteSession(req, res, next) {
   try {
-    const facultyId = req.faculty.universityId;
+    const { facultyId, isHod, department } = getSessionAccessScope(req);
     const { id } = req.params;
     if (!mongoose.Types.ObjectId.isValid(id)) {
       return res.status(400).json({ error: "Invalid session ID." });
     }
 
-    const deleted = await Session.findOneAndDelete({ _id: id, facultyId });
+    const deleted = await Session.findOneAndDelete(
+      isHod ? { _id: id, department } : { _id: id, facultyId }
+    );
     if (!deleted) {
       return res.status(404).json({ error: "Session not found." });
     }
 
     sessionEmbeddingCache.delete(id.toString());
-    const attendanceCleanup = await Attendance.deleteMany({
-      sessionId: deleted._id,
-      facultyId,
-    });
+    const attendanceCleanup = await Attendance.deleteMany(
+      isHod ? { sessionId: deleted._id } : { sessionId: deleted._id, facultyId }
+    );
 
     return res.json({
       message: "Session and associated attendance records deleted.",
@@ -692,21 +798,22 @@ async function scanBurst(req, res, next) {
  */
 async function exportSessionCsv(req, res, next) {
   try {
-    const facultyId = req.faculty.universityId;
+    const { facultyId, isHod, department } = getSessionAccessScope(req);
     const { id } = req.params;
     if (!mongoose.Types.ObjectId.isValid(id)) {
       return res.status(400).json({ error: "Invalid session ID." });
     }
 
-    const session = await Session.findOne({ _id: id, facultyId });
+    const session = await Session.findOne(
+      isHod ? { _id: id, department } : { _id: id, facultyId }
+    );
     if (!session) {
       return res.status(404).json({ error: "Session not found." });
     }
 
-    const roster = await Attendance.find({
-      sessionId: session._id,
-      facultyId,
-    }).sort({ studentId: 1 });
+    const roster = await Attendance.find(
+      isHod ? { sessionId: session._id } : { sessionId: session._id, facultyId }
+    ).sort({ studentId: 1 });
 
     const headers = [
       "Session ID",

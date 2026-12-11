@@ -44,6 +44,12 @@ async function protectFaculty(req, res, next) {
       });
     }
 
+    if (faculty.isApproved === false) {
+      return res.status(403).json({
+        error: "Your account has been suspended by the Head of Department.",
+      });
+    }
+
     req.faculty = faculty;
     return next();
   } catch (err) {
@@ -51,7 +57,21 @@ async function protectFaculty(req, res, next) {
   }
 }
 
+/**
+ * Restrict route access to authenticated Head of Department (HOD) accounts.
+ */
+function requireHod(req, res, next) {
+  const role = String(req.faculty?.role || "FACULTY").toUpperCase();
+  if (role !== "HOD") {
+    return res.status(403).json({
+      error: "Access denied. Head of Department (HOD) privileges required.",
+    });
+  }
+  return next();
+}
+
 module.exports = {
   getJwtSecret,
   protectFaculty,
+  requireHod,
 };

@@ -142,6 +142,8 @@ async function getStudentAttendanceHistory(req, res, next) {
 async function grantAttendance(req, res, next) {
   try {
     const facultyId = req.faculty.universityId;
+    const isHod = String(req.faculty?.role || "FACULTY").toUpperCase() === "HOD";
+    const hodDepartment = String(req.faculty?.department || "").trim().toUpperCase();
     const { sessionId, studentId, status = "PRESENT" } = req.body || {};
 
     if (!sessionId || !mongoose.Types.ObjectId.isValid(sessionId)) {
@@ -159,7 +161,9 @@ async function grantAttendance(req, res, next) {
       });
     }
 
-    const session = await Session.findOne({ _id: sessionId, facultyId });
+    const session = await Session.findOne(
+      isHod ? { _id: sessionId, department: hodDepartment } : { _id: sessionId, facultyId }
+    );
     if (!session) {
       return res.status(404).json({ error: "Session not found." });
     }
@@ -179,7 +183,7 @@ async function grantAttendance(req, res, next) {
     const record = await Attendance.findOneAndUpdate(
       { sessionId: session._id, studentId: student.studentId },
       {
-        facultyId,
+        facultyId: session.facultyId,
         semester: session.semester,
         division: session.division || "ALL",
         subjectCode: session.subjectCode,
@@ -221,19 +225,42 @@ async function grantAttendance(req, res, next) {
   }
 }
 
+async function findAuthorizedAttendanceRecord(req, recordId) {
+  const facultyId = req.faculty.universityId;
+  const isHod = String(req.faculty?.role || "FACULTY").toUpperCase() === "HOD";
+  const hodDepartment = String(req.faculty?.department || "").trim().toUpperCase();
+
+  if (!isHod) {
+    const record = await Attendance.findOne({ _id: recordId, facultyId });
+    if (!record) return { record: null, session: null };
+    const session = await Session.findOne({ _id: record.sessionId, facultyId }).select(
+      "subjectCode classroom department startedAt"
+    );
+    return { record, session };
+  }
+
+  const record = await Attendance.findById(recordId);
+  if (!record) return { record: null, session: null };
+  const session = await Session.findOne({
+    _id: record.sessionId,
+    department: hodDepartment,
+  }).select("subjectCode classroom department startedAt");
+  if (!session) return { record: null, session: null };
+  return { record, session };
+}
+
 /**
  * PATCH /api/attendance/:recordId
  * Toggle PRESENT/ABSENT (or apply explicit status) and mark as FACULTY_OVERRIDE.
  */
 async function overrideAttendance(req, res, next) {
   try {
-    const facultyId = req.faculty.universityId;
     const { recordId } = req.params;
     if (!mongoose.Types.ObjectId.isValid(recordId)) {
       return res.status(400).json({ error: "Invalid attendance record ID." });
     }
 
-    const record = await Attendance.findOne({ _id: recordId, facultyId });
+    const { record, session } = await findAuthorizedAttendanceRecord(req, recordId);
     if (!record) {
       return res.status(404).json({ error: "Attendance record not found." });
     }
@@ -256,10 +283,6 @@ async function overrideAttendance(req, res, next) {
     let emailDispatched = false;
     let emailError = null;
     if (record.status === "ABSENT" && !record.absentEmailSent) {
-      const session = await Session.findOne({
-        _id: record.sessionId,
-        facultyId,
-      }).select("subjectCode classroom department startedAt");
       const dispatchResult = await dispatchAbsenteeAlertForRecord(record, session);
       emailDispatched = dispatchResult.sent;
       if (!dispatchResult.sent && !dispatchResult.skipped) {
@@ -279,13 +302,12 @@ async function overrideAttendance(req, res, next) {
  */
 async function resendAbsenteeEmail(req, res, next) {
   try {
-    const facultyId = req.faculty.universityId;
     const { recordId } = req.params;
     if (!mongoose.Types.ObjectId.isValid(recordId)) {
       return res.status(400).json({ error: "Invalid attendance record ID." });
     }
 
-    const record = await Attendance.findOne({ _id: recordId, facultyId });
+    const { record, session } = await findAuthorizedAttendanceRecord(req, recordId);
     if (!record) {
       return res.status(404).json({ error: "Attendance record not found." });
     }
@@ -296,10 +318,6 @@ async function resendAbsenteeEmail(req, res, next) {
       });
     }
 
-    const session = await Session.findOne({
-      _id: record.sessionId,
-      facultyId,
-    }).select("subjectCode classroom department startedAt");
     const dispatchResult = await dispatchAbsenteeAlertForRecord(record, session, null, {
       force: true,
     });
@@ -324,20 +342,21 @@ async function resendAbsenteeEmail(req, res, next) {
 
 /**
  * DELETE /api/attendance/:recordId
- * Remove a single attendance record owned by the authenticated faculty.
+ * Remove a single attendance record owned by the authenticated faculty (or within HOD's department).
  */
 async function deleteAttendanceRecord(req, res, next) {
   try {
-    const facultyId = req.faculty.universityId;
     const { recordId } = req.params;
     if (!mongoose.Types.ObjectId.isValid(recordId)) {
       return res.status(400).json({ error: "Invalid attendance record ID." });
     }
 
-    const deleted = await Attendance.findOneAndDelete({ _id: recordId, facultyId });
-    if (!deleted) {
+    const { record } = await findAuthorizedAttendanceRecord(req, recordId);
+    if (!record) {
       return res.status(404).json({ error: "Attendance record not found." });
     }
+
+    const deleted = await Attendance.findByIdAndDelete(record._id);
 
     return res.json({
       message: "Attendance record deleted.",

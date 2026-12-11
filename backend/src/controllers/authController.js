@@ -4,6 +4,11 @@ const Faculty = require("../models/Faculty");
 const { getJwtSecret } = require("../middlewares/authMiddleware");
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const VALID_ROLES = new Set(["FACULTY", "HOD"]);
+
+function getHodAccessCode() {
+  return (process.env.HOD_ACCESS_CODE || "").trim() || "HOD2026";
+}
 
 function sanitizeFaculty(doc) {
   if (!doc) return null;
@@ -15,6 +20,8 @@ function sanitizeFaculty(doc) {
     department: doc.department,
     designation: doc.designation,
     phone: doc.phone,
+    role: doc.role || "FACULTY",
+    isApproved: doc.isApproved !== false,
     subjects: Array.isArray(doc.subjects) ? doc.subjects : [],
     createdAt: doc.createdAt,
     updatedAt: doc.updatedAt,
@@ -26,6 +33,7 @@ function signFacultyToken(faculty) {
     {
       id: faculty._id.toString(),
       universityId: faculty.universityId,
+      role: faculty.role || "FACULTY",
     },
     getJwtSecret(),
     { expiresIn: "7d" }
@@ -94,7 +102,23 @@ async function signup(req, res, next) {
       phone,
       subjects,
       password,
+      role,
+      hodAccessCode,
     } = req.body || {};
+
+    const normalizedRole = role ? String(role).trim().toUpperCase() : "FACULTY";
+    if (!VALID_ROLES.has(normalizedRole)) {
+      return res.status(400).json({ error: "role must be either 'FACULTY' or 'HOD'." });
+    }
+
+    if (normalizedRole === "HOD") {
+      const providedCode = String(hodAccessCode || "").trim();
+      if (!providedCode || providedCode !== getHodAccessCode()) {
+        return res.status(403).json({
+          error: "Invalid HOD Authorization Code. Contact your institution administrator.",
+        });
+      }
+    }
 
     const cleanUniversityId = String(universityId || "").trim().toUpperCase();
     const cleanFullName = String(fullName || "").trim();
@@ -140,6 +164,8 @@ async function signup(req, res, next) {
       department: cleanDepartment,
       designation: cleanDesignation,
       phone: cleanPhone,
+      role: normalizedRole,
+      isApproved: true,
       subjects: normalizeSubjects(subjects, cleanDepartment),
       passwordHash,
     });
@@ -161,8 +187,13 @@ async function signup(req, res, next) {
  */
 async function signin(req, res, next) {
   try {
-    const { identifier, universityId, email, password } = req.body || {};
+    const { identifier, universityId, email, password, role } = req.body || {};
     const rawLogin = String(identifier || universityId || email || "").trim();
+    const requestedRole = role ? String(role).trim().toUpperCase() : "";
+
+    if (requestedRole && !VALID_ROLES.has(requestedRole)) {
+      return res.status(400).json({ error: "role must be either 'FACULTY' or 'HOD'." });
+    }
 
     if (!rawLogin || !password) {
       return res.status(400).json({
@@ -184,6 +215,19 @@ async function signin(req, res, next) {
     const passwordMatches = await bcrypt.compare(String(password), faculty.passwordHash);
     if (!passwordMatches) {
       return res.status(401).json({ error: "Invalid credentials." });
+    }
+
+    if (faculty.isApproved === false) {
+      return res.status(403).json({
+        error: "Your account has been suspended by the Head of Department.",
+      });
+    }
+
+    const accountRole = (faculty.role || "FACULTY").toUpperCase();
+    if (requestedRole === "HOD" && accountRole !== "HOD") {
+      return res.status(403).json({
+        error: "This account does not have Head of Department (HOD) privileges.",
+      });
     }
 
     const token = signFacultyToken(faculty);
@@ -283,4 +327,5 @@ module.exports = {
   signin,
   getProfile,
   updateProfile,
+  sanitizeFaculty,
 };

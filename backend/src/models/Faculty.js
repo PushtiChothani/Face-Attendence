@@ -82,6 +82,15 @@ const facultySchema = new mongoose.Schema(
       type: [facultySubjectSchema],
       default: [],
     },
+    role: {
+      type: String,
+      enum: ["FACULTY", "HOD"],
+      default: "FACULTY",
+    },
+    isApproved: {
+      type: Boolean,
+      default: true,
+    },
     passwordHash: {
       type: String,
       required: true,

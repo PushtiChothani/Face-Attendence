@@ -11,9 +11,10 @@ const {
   getAttendanceShortage,
   sendDetentionWarning,
 } = require("./controllers/sessionController");
-const { protectFaculty } = require("./middlewares/authMiddleware");
+const { protectFaculty, requireHod } = require("./middlewares/authMiddleware");
 const attendanceRoutes = require("./routes/attendanceRoutes");
 const authRoutes = require("./routes/authRoutes");
+const hodRoutes = require("./routes/hodRoutes");
 const sessionRoutes = require("./routes/sessionRoutes");
 const studentRoutes = require("./routes/studentRoutes");
 
@@ -63,6 +64,7 @@ app.use("/api/auth", authRoutes);
 app.use("/api/students", studentRoutes);
 app.use("/api/sessions", protectFaculty, sessionRoutes);
 app.use("/api/attendance", protectFaculty, attendanceRoutes);
+app.use("/api/hod", protectFaculty, requireHod, hodRoutes);
 app.get("/api/analytics/shortage", protectFaculty, getAttendanceShortage);
 app.post(
   "/api/analytics/send-detention-warning",
