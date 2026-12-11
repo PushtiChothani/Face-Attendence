@@ -22,6 +22,10 @@ const alertSettingsSchema = new mongoose.Schema(
       default: "",
       trim: true,
     },
+    demoTimeLockBypass: {
+      type: Boolean,
+      default: false,
+    },
   },
   {
     timestamps: true,

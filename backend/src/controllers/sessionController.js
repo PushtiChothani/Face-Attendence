@@ -5,8 +5,21 @@ const Attendance = require("../models/Attendance");
 const Faculty = require("../models/Faculty");
 const Session = require("../models/Session");
 const Student = require("../models/Student");
-const { dispatchAbsenteeAlertForRecord } = require("./attendanceController");
+const Timetable = require("../models/Timetable");
+const ExtraLecture = require("../models/ExtraLecture");
+const EditRequest = require("../models/EditRequest");
+const {
+  dispatchAbsenteeAlertForRecord,
+  computeDetentionAnalytics,
+} = require("./attendanceController");
 const { buildDivisionFilter } = require("./studentController");
+const { getAlertSettings } = require("../services/dailyAlertService");
+const {
+  formatLocalDateYYYYMMDD,
+  evaluateSessionScanAccess,
+  evaluateSessionEditAccess,
+  annotateSessionsLockState,
+} = require("../services/scheduleLockService");
 const { sendDetentionWarningEmail } = require("../services/emailService");
 
 const ML_SERVICE_URL = (process.env.ML_SERVICE_URL || "http://127.0.0.1:8000").replace(
@@ -70,6 +83,77 @@ async function startSession(req, res, next) {
         error:
           "subjectCode, classroom, department, and valid semester (>=1) are all required.",
       });
+    }
+
+    // Enforce published timetable time-window unless Demo Time-Lock Bypass is enabled
+    const alertSettings = await getAlertSettings();
+    if (!alertSettings?.demoTimeLockBypass) {
+      const now = new Date();
+      const dayCode = ["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"][now.getDay()];
+      const todayDate = formatLocalDateYYYYMMDD(now);
+      const nowMin = now.getHours() * 60 + now.getMinutes();
+
+      const [recurringSlots, extraSlots] = await Promise.all([
+        dayCode === "SUN"
+          ? Promise.resolve([])
+          : Timetable.find({
+              facultyId,
+              department: cleanDept,
+              semester: semesterNum,
+              subjectCode: cleanSubject,
+              dayOfWeek: dayCode,
+              isPublished: { $ne: false },
+            }).lean(),
+        ExtraLecture.find({
+          facultyId,
+          department: cleanDept,
+          semester: semesterNum,
+          subjectCode: cleanSubject,
+          specificDate: todayDate,
+        }).lean(),
+      ]);
+
+      const matchingDaySlots = [...recurringSlots, ...extraSlots];
+
+      const divCompatible = matchingDaySlots.filter((s) => {
+        const slotDiv = String(s.division || "ALL").trim().toUpperCase();
+        return slotDiv === "ALL" || cleanDivision === "ALL" || slotDiv === cleanDivision;
+      });
+
+      if (divCompatible.length === 0) {
+        const weekdayLabel = now.toLocaleDateString("en-US", { weekday: "long" });
+        const dayPart = String(now.getDate()).padStart(2, "0");
+        const monthPart = now.toLocaleDateString("en-US", { month: "short" });
+        const formattedToday = `${weekdayLabel}, ${dayPart} ${monthPart} ${now.getFullYear()}`;
+        return res.status(403).json({
+          error: `Locked: ${cleanSubject} has no lecture scheduled on ${formattedToday}. Arrange an Extra Lecture or enable "Demo Time-Lock Bypass" in Institution Settings.`,
+          code: "TIME_LOCK_BLOCKED",
+        });
+      }
+
+      if (nowMin >= 18 * 60) {
+        return res.status(403).json({
+          error: "Attendance for today locked at 6:00 PM. Request HOD approval to unlock.",
+          code: "CLASS_WINDOW_ENDED",
+        });
+      }
+
+      const openSlot = divCompatible.find((s) => {
+        const [sh, sm] = String(s.startTime || "").split(":").map(Number);
+        if (!Number.isFinite(sh)) return false;
+        const sMin = sh * 60 + (sm || 0);
+        return nowMin >= sMin && nowMin < 18 * 60;
+      });
+
+      if (!openSlot) {
+        const earliestStart = divCompatible
+          .map((s) => s.startTime)
+          .sort()[0];
+        return res.status(403).json({
+          error: `Time-Lock Active: ${cleanSubject} starts at ${earliestStart} today. You can open Live Kiosk from its scheduled start time until 6:00 PM.`,
+          code: "TIME_LOCK_BLOCKED",
+        });
+      }
     }
 
     const session = await Session.create({
@@ -262,7 +346,9 @@ async function listSessions(req, res, next) {
       };
     });
 
-    return res.json({ sessions: enrichedSessions, count: enrichedSessions.length });
+    const lockAnnotated = await annotateSessionsLockState(enrichedSessions, req.faculty);
+
+    return res.json({ sessions: lockAnnotated, count: lockAnnotated.length });
   } catch (err) {
     return next(err);
   }
@@ -307,9 +393,17 @@ async function getSessionDetails(req, res, next) {
         ? Number(((presentCount / totalStudents) * 100).toFixed(1))
         : 0;
 
+    const access = await evaluateSessionEditAccess(session, req.faculty);
+
     return res.json({
       session: {
         ...session,
+        isTimeLocked: access.isTimeLocked,
+        unlockMode: access.unlockMode,
+        slotEndAt: access.slotEndAt,
+        graceEndsAt: access.graceEndsAt,
+        approvedUntil: access.approvedUntil,
+        editRequestStatus: access.editRequestStatus,
         faculty: prof
           ? {
               universityId: prof.universityId,
@@ -370,9 +464,17 @@ async function getSessionById(req, res, next) {
         .lean(),
     ]);
 
+    const access = await evaluateSessionEditAccess(session, req.faculty);
+
     return res.json({
       session: {
         ...session,
+        isTimeLocked: access.isTimeLocked,
+        unlockMode: access.unlockMode,
+        slotEndAt: access.slotEndAt,
+        graceEndsAt: access.graceEndsAt,
+        approvedUntil: access.approvedUntil,
+        editRequestStatus: access.editRequestStatus,
         faculty: prof
           ? {
               universityId: prof.universityId,
@@ -615,6 +717,18 @@ async function handleSessionScan(
       });
     }
 
+    const scanAccess = await evaluateSessionScanAccess(session, req.faculty);
+    if (!scanAccess.allowed) {
+      session.status = "COMPLETED";
+      session.endedAt = new Date();
+      await session.save();
+      sessionEmbeddingCache.delete(session._id.toString());
+      return res.status(scanAccess.statusCode || 403).json({
+        error: scanAccess.error,
+        code: scanAccess.code || "CLASS_WINDOW_ENDED",
+      });
+    }
+
     const { threshold } = req.body;
     const effectiveThreshold =
       typeof threshold === "number" && Number.isFinite(threshold)
@@ -798,164 +912,28 @@ async function exportSessionCsv(req, res, next) {
 }
 
 /**
- * Compute students whose overall attendance percentage across COMPLETED sessions is below 75%
- * strictly within the authenticated faculty's subject/semester/division scope.
- */
-async function computeShortageStudents(facultyId, filters = {}) {
-  const sessionFilter = { status: "COMPLETED", facultyId };
-
-  if (filters.department && String(filters.department).trim() !== "") {
-    sessionFilter.department = String(filters.department).trim().toUpperCase();
-  }
-  if (filters.semester !== undefined && String(filters.semester).trim() !== "") {
-    const semNum = parseSemester(filters.semester);
-    if (semNum) {
-      sessionFilter.semester = semNum;
-    }
-  }
-  if (filters.division && String(filters.division).trim() !== "") {
-    const div = normalizeDivision(filters.division);
-    if (div !== "ALL") {
-      sessionFilter.division = div;
-    }
-  }
-  if (filters.subjectCode && String(filters.subjectCode).trim() !== "") {
-    sessionFilter.subjectCode = String(filters.subjectCode).trim().toUpperCase();
-  }
-
-  const completedSessions = await Session.find(sessionFilter).select(
-    "_id department semester division subjectCode"
-  );
-  if (completedSessions.length === 0) {
-    return { completedSessionsCount: 0, students: [] };
-  }
-
-  const completedIds = completedSessions.map((s) => s._id);
-  const sessionMetaMap = new Map(
-    completedSessions.map((s) => [s._id.toString(), s])
-  );
-
-  const aggregated = await Attendance.aggregate([
-    { $match: { sessionId: { $in: completedIds }, facultyId } },
-    {
-      $group: {
-        _id: {
-          studentId: "$studentId",
-          semester: "$semester",
-          division: "$division",
-          subjectCode: "$subjectCode",
-        },
-        name: { $first: "$name" },
-        firstSessionId: { $first: "$sessionId" },
-        totalSessions: { $sum: 1 },
-        presentSessions: {
-          $sum: {
-            $cond: [{ $eq: ["$status", "PRESENT"] }, 1, 0],
-          },
-        },
-      },
-    },
-    {
-      $project: {
-        _id: 0,
-        studentId: "$_id.studentId",
-        semester: "$_id.semester",
-        division: "$_id.division",
-        subjectCode: "$_id.subjectCode",
-        name: 1,
-        firstSessionId: 1,
-        totalSessions: 1,
-        presentSessions: 1,
-        absentSessions: { $subtract: ["$totalSessions", "$presentSessions"] },
-        attendancePercentage: {
-          $round: [
-            {
-              $multiply: [
-                { $divide: ["$presentSessions", "$totalSessions"] },
-                100,
-              ],
-            },
-            2,
-          ],
-        },
-      },
-    },
-    { $match: { attendancePercentage: { $lt: 75 } } },
-    { $sort: { attendancePercentage: 1, studentId: 1 } },
-  ]);
-
-  const studentIds = [...new Set(aggregated.map((entry) => entry.studentId))];
-  const studentLookup = { studentId: { $in: studentIds } };
-  if (sessionFilter.department) studentLookup.department = sessionFilter.department;
-  if (sessionFilter.semester) studentLookup.semester = sessionFilter.semester;
-
-  const profiles =
-    studentIds.length > 0
-      ? await Student.find(studentLookup).select(
-          "studentId name department semester division studentEmail parentEmail"
-        )
-      : [];
-  const profileMap = new Map(
-    profiles.map((p) => [`${p.department}::${p.semester}::${p.studentId}`, p])
-  );
-
-  const students = aggregated.map((entry) => {
-    const fallbackSession = entry.firstSessionId
-      ? sessionMetaMap.get(entry.firstSessionId.toString())
-      : null;
-    const dept = fallbackSession?.department || sessionFilter.department || "";
-    const sem = entry.semester || fallbackSession?.semester || "";
-    const profile =
-      profileMap.get(`${dept}::${sem}::${entry.studentId}`) ||
-      profiles.find((p) => p.studentId === entry.studentId && Number(p.semester) === Number(sem));
-
-    return {
-      studentId: entry.studentId,
-      name: profile?.name || entry.name,
-      totalSessions: entry.totalSessions,
-      presentSessions: entry.presentSessions,
-      absentSessions: entry.absentSessions,
-      attendancePercentage: entry.attendancePercentage,
-      department: profile?.department || dept,
-      semester: profile?.semester || sem,
-      division: profile?.division || entry.division || fallbackSession?.division || "ALL",
-      subjectCode: entry.subjectCode || fallbackSession?.subjectCode || "",
-      studentEmail: profile?.studentEmail || "",
-      parentEmail: profile?.parentEmail || "",
-    };
-  });
-
-  return {
-    completedSessionsCount: completedSessions.length,
-    students,
-  };
-}
-
-/**
  * GET /api/analytics/shortage
  */
 async function getAttendanceShortage(req, res, next) {
   try {
-    const facultyId = req.faculty.universityId;
-    const { completedSessionsCount, students } = await computeShortageStudents(
-      facultyId,
-      {
-        department: req.query.department,
-        semester: req.query.semester,
-        division: req.query.division,
-        subjectCode: req.query.subjectCode,
-      }
-    );
-
-    const sanitizedStudents = students.map(
-      ({ studentEmail: _s, parentEmail: _p, ...rest }) => rest
-    );
+    const analytics = await computeDetentionAnalytics({
+      faculty: req.faculty,
+      scope: req.query.scope || "subject",
+      department: req.query.department,
+      semester: req.query.semester,
+      division: req.query.division,
+      subjectCode: req.query.subjectCode,
+    });
 
     return res.json({
-      threshold: 75,
-      completedSessionsCount,
-      count: sanitizedStudents.length,
-      students: sanitizedStudents,
+      threshold: analytics.threshold,
+      detainedThreshold: analytics.detainedThreshold,
+      scope: analytics.scope,
+      completedSessionsCount: analytics.completedSessionsCount,
+      detainedRiskCount: analytics.detainedRiskCount,
+      warningCount: analytics.warningCount,
+      count: analytics.students.length,
+      students: analytics.students,
     });
   } catch (err) {
     return next(err);
@@ -967,9 +945,15 @@ async function getAttendanceShortage(req, res, next) {
  */
 async function sendDetentionWarning(req, res, next) {
   try {
-    const facultyId = req.faculty.universityId;
-    const { studentId, sendAll, semester, division, subjectCode, department } =
-      req.body || {};
+    const {
+      studentId,
+      sendAll,
+      scope = "subject",
+      semester,
+      division,
+      subjectCode,
+      department,
+    } = req.body || {};
     const targetStudentId = String(studentId || "").trim().toUpperCase();
 
     if (!sendAll && !targetStudentId) {
@@ -978,10 +962,14 @@ async function sendDetentionWarning(req, res, next) {
       });
     }
 
-    const { students: shortageStudents } = await computeShortageStudents(
-      facultyId,
-      { semester, division, subjectCode, department }
-    );
+    const { students: shortageStudents } = await computeDetentionAnalytics({
+      faculty: req.faculty,
+      scope,
+      semester,
+      division,
+      subjectCode,
+      department,
+    });
     let targets = shortageStudents;
 
     if (!sendAll) {
@@ -1018,6 +1006,7 @@ async function sendDetentionWarning(req, res, next) {
           studentId: student.studentId,
           studentName: student.name,
           attendancePercentage: student.attendancePercentage,
+          sent: true,
           status: "SENT",
           messageId: result.messageId,
         });
@@ -1027,16 +1016,131 @@ async function sendDetentionWarning(req, res, next) {
           studentId: student.studentId,
           studentName: student.name,
           attendancePercentage: student.attendancePercentage,
+          sent: false,
           status: "FAILED",
           error: err.message || "Failed to send detention warning email.",
         });
       }
     }
 
+    const message =
+      sentCount > 0
+        ? `Sent ${sentCount} detention warning email${sentCount === 1 ? "" : "s"}${
+            failedCount > 0 ? ` (${failedCount} failed)` : ""
+          }.`
+        : failedCount > 0
+          ? `Failed to send ${failedCount} warning email(s): ${details[0]?.error || "SMTP error"}`
+          : "No eligible students below 75% to notify.";
+
     return res.json({
+      message,
       sentCount,
       failedCount,
+      results: details,
       details,
+    });
+  } catch (err) {
+    return next(err);
+  }
+}
+
+/**
+ * PATCH /api/sessions/:id
+ * Validates slot-window lock for faculty attendance/session modifications.
+ */
+async function updateSessionRecord(req, res, next) {
+  try {
+    const { facultyId, isHod, department } = getSessionAccessScope(req);
+    const { id } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(id)) {
+      return res.status(400).json({ error: "Invalid session ID." });
+    }
+
+    const sessionQuery = isHod ? { _id: id, department } : { _id: id, facultyId };
+    const session = await Session.findOne(sessionQuery);
+    if (!session) {
+      return res.status(404).json({ error: "Session not found." });
+    }
+
+    const editAccess = await evaluateSessionEditAccess(session, req.faculty);
+    if (!editAccess.allowed) {
+      return res.status(editAccess.statusCode || 403).json({
+        error: editAccess.error,
+        code: editAccess.code || "CLASS_WINDOW_ENDED",
+      });
+    }
+
+    if (req.body?.status === "COMPLETED") {
+      session.status = "COMPLETED";
+      session.endedAt = session.endedAt || new Date();
+      await session.save();
+    }
+
+    return res.json({ session });
+  } catch (err) {
+    return next(err);
+  }
+}
+
+/**
+ * POST /api/sessions/:id/request-edit
+ * Faculty submits an HOD unlock request for a locked session after the 5:00-6:00 PM grace window.
+ */
+async function requestSessionEdit(req, res, next) {
+  try {
+    const { facultyId, isHod, department } = getSessionAccessScope(req);
+    const { id } = req.params;
+    const reason = String(req.body?.reason || "").trim();
+
+    if (!mongoose.Types.ObjectId.isValid(id)) {
+      return res.status(400).json({ error: "Invalid session ID." });
+    }
+    if (!reason) {
+      return res.status(400).json({ error: "Please enter a brief reason for unlocking attendance edits." });
+    }
+
+    const sessionQuery = isHod ? { _id: id, department } : { _id: id, facultyId };
+    const session = await Session.findOne(sessionQuery).lean();
+    if (!session) {
+      return res.status(404).json({ error: "Session not found." });
+    }
+
+    const access = await evaluateSessionEditAccess(session, req.faculty);
+    if (access.allowed && access.unlockMode !== "HOD") {
+      return res.status(400).json({
+        error: "Attendance editing is already unlocked for this session.",
+      });
+    }
+
+    const existingPending = await EditRequest.findOne({
+      sessionId: session._id,
+      facultyId: session.facultyId,
+      status: "PENDING",
+    });
+    if (existingPending) {
+      return res.status(409).json({
+        error: "An HOD unlock request for this lecture is already pending review.",
+        editRequest: existingPending,
+      });
+    }
+
+    const lectureDate = formatLocalDateYYYYMMDD(session.startedAt || session.createdAt);
+    const created = await EditRequest.create({
+      sessionId: session._id,
+      department: session.department,
+      facultyId: session.facultyId,
+      facultyName: req.faculty?.fullName || session.facultyId,
+      subjectCode: session.subjectCode,
+      semester: session.semester,
+      division: session.division || "ALL",
+      lectureDate,
+      reason,
+      status: "PENDING",
+    });
+
+    return res.status(201).json({
+      message: "Unlock request sent to your Head of Department for review.",
+      editRequest: created,
     });
   } catch (err) {
     return next(err);
@@ -1048,6 +1152,8 @@ module.exports = {
   listSessions,
   getSessionById,
   getSessionDetails,
+  updateSessionRecord,
+  requestSessionEdit,
   endSession,
   deleteSession,
   scanFrame,

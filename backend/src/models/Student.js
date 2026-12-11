@@ -41,6 +41,11 @@ const studentSchema = new mongoose.Schema(
       lowercase: true,
       trim: true,
     },
+    parentPhone: {
+      type: String,
+      default: "",
+      trim: true,
+    },
     photoUrl: {
       type: String,
       default: "",

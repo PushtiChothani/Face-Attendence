@@ -21,8 +21,12 @@ async function getDailyAlertSettings(_req, res, next) {
  */
 async function updateDailyAlertSettings(req, res, next) {
   try {
-    const { dispatchTime, enabled } = req.body || {};
-    const settings = await updateAlertSettings({ dispatchTime, enabled });
+    const { dispatchTime, enabled, demoTimeLockBypass } = req.body || {};
+    const settings = await updateAlertSettings({
+      dispatchTime,
+      enabled,
+      demoTimeLockBypass,
+    });
     return res.json({
       message: "End-of-day parent alert schedule updated.",
       ...settings,

@@ -51,10 +51,11 @@ async function getAlertSettings() {
     dispatchTime: TIME_REGEX.test(doc.dispatchTime) ? doc.dispatchTime : "17:30",
     enabled: doc.enabled !== false,
     lastAutoDispatchDate: doc.lastAutoDispatchDate || "",
+    demoTimeLockBypass: Boolean(doc.demoTimeLockBypass),
   };
 }
 
-async function updateAlertSettings({ dispatchTime, enabled } = {}) {
+async function updateAlertSettings({ dispatchTime, enabled, demoTimeLockBypass } = {}) {
   let doc = await AlertSettings.findOne({ key: "default" });
   if (!doc) {
     doc = new AlertSettings({
@@ -62,6 +63,7 @@ async function updateAlertSettings({ dispatchTime, enabled } = {}) {
       dispatchTime: getDefaultDispatchTime(),
       enabled: true,
       lastAutoDispatchDate: "",
+      demoTimeLockBypass: false,
     });
   }
 
@@ -79,11 +81,16 @@ async function updateAlertSettings({ dispatchTime, enabled } = {}) {
     doc.enabled = Boolean(enabled);
   }
 
+  if (demoTimeLockBypass !== undefined) {
+    doc.demoTimeLockBypass = Boolean(demoTimeLockBypass);
+  }
+
   await doc.save();
   return {
     dispatchTime: doc.dispatchTime,
     enabled: doc.enabled !== false,
     lastAutoDispatchDate: doc.lastAutoDispatchDate || "",
+    demoTimeLockBypass: Boolean(doc.demoTimeLockBypass),
   };
 }
 

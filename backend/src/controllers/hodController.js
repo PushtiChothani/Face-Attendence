@@ -1,5 +1,6 @@
 const mongoose = require("mongoose");
 const Attendance = require("../models/Attendance");
+const EditRequest = require("../models/EditRequest");
 const Faculty = require("../models/Faculty");
 const Session = require("../models/Session");
 const { sanitizeFaculty } = require("./authController");
@@ -335,8 +336,90 @@ async function updateFacultyStatus(req, res, next) {
   }
 }
 
+/**
+ * GET /api/hod/edit-requests
+ * Lists post-cutoff attendance edit unlock requests for the HOD's department.
+ */
+async function listEditRequests(req, res, next) {
+  try {
+    const department = String(req.faculty?.department || "").trim().toUpperCase();
+    const filter = department ? { department } : {};
+    const requests = await EditRequest.find(filter)
+      .sort({ createdAt: -1 })
+      .lean();
+
+    // Sort PENDING first, then by createdAt descending
+    const rank = { PENDING: 0, APPROVED: 1, REJECTED: 2 };
+    requests.sort((a, b) => {
+      const ra = rank[a.status] ?? 9;
+      const rb = rank[b.status] ?? 9;
+      if (ra !== rb) return ra - rb;
+      return new Date(b.createdAt) - new Date(a.createdAt);
+    });
+
+    const summary = {
+      total: requests.length,
+      pendingCount: requests.filter((r) => r.status === "PENDING").length,
+      approvedCount: requests.filter((r) => r.status === "APPROVED").length,
+      rejectedCount: requests.filter((r) => r.status === "REJECTED").length,
+    };
+
+    return res.json({ department, summary, requests });
+  } catch (err) {
+    return next(err);
+  }
+}
+
+/**
+ * PATCH /api/hod/edit-requests/:id/review
+ * Approves (granting a 1-hour temporary unlock window) or rejects a faculty edit request.
+ */
+async function reviewEditRequest(req, res, next) {
+  try {
+    const { id } = req.params;
+    if (!mongoose.Types.ObjectId.isValid(id)) {
+      return res.status(400).json({ error: "Invalid edit request ID." });
+    }
+
+    const department = String(req.faculty?.department || "").trim().toUpperCase();
+    const action = String(req.body?.action || req.defaultAction || "").trim().toUpperCase();
+    if (action !== "APPROVE" && action !== "REJECT") {
+      return res.status(400).json({ error: "action must be either 'APPROVE' or 'REJECT'." });
+    }
+
+    const filter = department ? { _id: id, department } : { _id: id };
+    const doc = await EditRequest.findOne(filter);
+    if (!doc) {
+      return res.status(404).json({ error: "Edit request not found in your department." });
+    }
+
+    const now = new Date();
+    const durationMinutes = Number(req.body?.durationMinutes) || 60;
+    doc.status = action === "APPROVE" ? "APPROVED" : "REJECTED";
+    doc.approvedUntil =
+      action === "APPROVE"
+        ? new Date(now.getTime() + durationMinutes * 60 * 1000)
+        : null;
+    doc.reviewedBy = String(req.faculty?.universityId || "").toUpperCase();
+    doc.reviewedAt = now;
+    await doc.save();
+
+    return res.json({
+      message:
+        action === "APPROVE"
+          ? `Approved 1-hour attendance edit unlock for ${doc.facultyName || doc.facultyId} (${doc.subjectCode}).`
+          : `Rejected edit unlock request for ${doc.facultyName || doc.facultyId} (${doc.subjectCode}).`,
+      editRequest: doc,
+    });
+  } catch (err) {
+    return next(err);
+  }
+}
+
 module.exports = {
   listDepartmentFaculty,
   getLectureCompliance,
   updateFacultyStatus,
+  listEditRequests,
+  reviewEditRequest,
 };

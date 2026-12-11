@@ -5,6 +5,7 @@ const {
   bulkImportStudents,
   enrollStudent,
   listStudents,
+  getStudentAnalytics,
   resetStudentFace,
   deleteStudent,
   selfVerifyStudent,
@@ -21,6 +22,7 @@ router.post("/self-enroll", upload.array("photos", 5), selfEnrollStudent);
 router.post("/bulk-import", protectFaculty, bulkImportStudents);
 router.post("/enroll", protectFaculty, upload.any(), enrollStudent);
 router.get("/", protectFaculty, listStudents);
+router.get("/:id/analytics", protectFaculty, getStudentAnalytics);
 router.patch("/:studentId/reset-face", protectFaculty, resetStudentFace);
 router.delete("/:id", protectFaculty, deleteStudent);
 

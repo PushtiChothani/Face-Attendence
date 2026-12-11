@@ -1,8 +1,10 @@
 const mongoose = require("mongoose");
 const Attendance = require("../models/Attendance");
+const Faculty = require("../models/Faculty");
 const Session = require("../models/Session");
 const Student = require("../models/Student");
 const { sendAbsenteeAlert } = require("../services/emailService");
+const { evaluateSessionEditAccess } = require("../services/scheduleLockService");
 
 /**
  * Dispatch an absentee email alert for one Attendance record and mark it sent ONLY on confirmed delivery.
@@ -168,6 +170,14 @@ async function grantAttendance(req, res, next) {
       return res.status(404).json({ error: "Session not found." });
     }
 
+    const editAccess = await evaluateSessionEditAccess(session, req.faculty);
+    if (!editAccess.allowed) {
+      return res.status(editAccess.statusCode || 403).json({
+        error: editAccess.error,
+        code: editAccess.code || "CLASS_WINDOW_ENDED",
+      });
+    }
+
     const student = await Student.findOne({
       department: session.department,
       semester: session.semester,
@@ -224,7 +234,7 @@ async function findAuthorizedAttendanceRecord(req, recordId) {
     const record = await Attendance.findOne({ _id: recordId, facultyId });
     if (!record) return { record: null, session: null };
     const session = await Session.findOne({ _id: record.sessionId, facultyId }).select(
-      "subjectCode classroom department startedAt"
+      "facultyId subjectCode classroom department semester division startedAt createdAt"
     );
     return { record, session };
   }
@@ -234,7 +244,7 @@ async function findAuthorizedAttendanceRecord(req, recordId) {
   const session = await Session.findOne({
     _id: record.sessionId,
     department: hodDepartment,
-  }).select("subjectCode classroom department startedAt");
+  }).select("facultyId subjectCode classroom department semester division startedAt createdAt");
   if (!session) return { record: null, session: null };
   return { record, session };
 }
@@ -253,6 +263,14 @@ async function overrideAttendance(req, res, next) {
     const { record, session } = await findAuthorizedAttendanceRecord(req, recordId);
     if (!record) {
       return res.status(404).json({ error: "Attendance record not found." });
+    }
+
+    const editAccess = await evaluateSessionEditAccess(session, req.faculty);
+    if (!editAccess.allowed) {
+      return res.status(editAccess.statusCode || 403).json({
+        error: editAccess.error,
+        code: editAccess.code || "CLASS_WINDOW_ENDED",
+      });
     }
 
     const requestedStatus = req.body?.status;
@@ -331,9 +349,17 @@ async function deleteAttendanceRecord(req, res, next) {
       return res.status(400).json({ error: "Invalid attendance record ID." });
     }
 
-    const { record } = await findAuthorizedAttendanceRecord(req, recordId);
+    const { record, session } = await findAuthorizedAttendanceRecord(req, recordId);
     if (!record) {
       return res.status(404).json({ error: "Attendance record not found." });
+    }
+
+    const editAccess = await evaluateSessionEditAccess(session, req.faculty);
+    if (!editAccess.allowed) {
+      return res.status(editAccess.statusCode || 403).json({
+        error: editAccess.error,
+        code: editAccess.code || "CLASS_WINDOW_ENDED",
+      });
     }
 
     const deleted = await Attendance.findByIdAndDelete(record._id);
@@ -347,8 +373,289 @@ async function deleteAttendanceRecord(req, res, next) {
   }
 }
 
+/**
+ * Compute students below 75% attendance across either:
+ * - scope === "subject": the active subject/semester/division workspace (faculty-scoped unless HOD)
+ * - scope === "all": all subjects & semesters across the faculty/HOD's department
+ */
+async function computeDetentionAnalytics({
+  faculty,
+  scope = "subject",
+  department,
+  semester,
+  division,
+  subjectCode,
+} = {}) {
+  const cleanScope = String(scope || "subject").toLowerCase() === "all" ? "all" : "subject";
+  const facultyId = String(faculty?.universityId || "").trim().toUpperCase();
+  const isHod = String(faculty?.role || "FACULTY").toUpperCase() === "HOD";
+  const cleanDept = String(department || faculty?.department || "")
+    .trim()
+    .toUpperCase();
+
+  const sessionFilter = { status: "COMPLETED" };
+  if (cleanDept) {
+    sessionFilter.department = cleanDept;
+  }
+
+  if (cleanScope === "subject") {
+    if (!isHod && facultyId) {
+      sessionFilter.facultyId = facultyId;
+    }
+    if (semester !== undefined && String(semester).trim() !== "") {
+      const semNum = Number(semester);
+      if (Number.isInteger(semNum) && semNum >= 1) {
+        sessionFilter.semester = semNum;
+      }
+    }
+    if (division && String(division).trim() !== "") {
+      const div = String(division).trim().toUpperCase();
+      if (div !== "ALL") {
+        sessionFilter.division = div;
+      }
+    }
+    if (subjectCode && String(subjectCode).trim() !== "") {
+      sessionFilter.subjectCode = String(subjectCode).trim().toUpperCase();
+    }
+  } else {
+    // All Subjects & Semesters scope: allow optional semester/division narrowing if explicitly passed
+    if (semester !== undefined && String(semester).trim() !== "") {
+      const semNum = Number(semester);
+      if (Number.isInteger(semNum) && semNum >= 1) {
+        sessionFilter.semester = semNum;
+      }
+    }
+    if (division && String(division).trim() !== "") {
+      const div = String(division).trim().toUpperCase();
+      if (div !== "ALL") {
+        sessionFilter.division = div;
+      }
+    }
+  }
+
+  const completedSessions = await Session.find(sessionFilter)
+    .select("_id facultyId department semester division subjectCode")
+    .lean();
+
+  if (completedSessions.length === 0) {
+    return {
+      threshold: 75,
+      detainedThreshold: 65,
+      scope: cleanScope,
+      completedSessionsCount: 0,
+      detainedRiskCount: 0,
+      warningCount: 0,
+      students: [],
+    };
+  }
+
+  const completedIds = completedSessions.map((s) => s._id);
+  const sessionMetaMap = new Map(
+    completedSessions.map((s) => [s._id.toString(), s])
+  );
+
+  // Build subjectName lookup from department faculty assignments
+  const subjectNameMap = new Map();
+  const facDocs = await Faculty.find(
+    cleanDept ? { department: cleanDept } : {}
+  )
+    .select("subjects")
+    .lean();
+  for (const f of facDocs) {
+    for (const sub of f.subjects || []) {
+      const key = `${Number(sub.semester)}::${String(sub.subjectCode || "").toUpperCase()}`;
+      if (sub.subjectName && !subjectNameMap.has(key)) {
+        subjectNameMap.set(key, sub.subjectName);
+      }
+    }
+  }
+
+  const records = await Attendance.find({
+    sessionId: { $in: completedIds },
+  })
+    .select("sessionId studentId name semester division subjectCode status")
+    .lean();
+
+  // Group per student -> overall + subjectBreakdown
+  const byStudent = new Map();
+  for (const rec of records) {
+    const sess = sessionMetaMap.get(rec.sessionId.toString());
+    if (!sess) continue;
+    const dept = sess.department || cleanDept;
+    const sem = Number(rec.semester || sess.semester);
+    const sid = String(rec.studentId || "").trim();
+    const sKey = `${dept}::${sem}::${sid}`;
+
+    if (!byStudent.has(sKey)) {
+      byStudent.set(sKey, {
+        studentId: sid,
+        name: rec.name,
+        department: dept,
+        semester: sem,
+        division: rec.division || sess.division || "ALL",
+        attendedCount: 0,
+        totalSessions: 0,
+        subjectsMap: new Map(),
+      });
+    }
+
+    const entry = byStudent.get(sKey);
+    entry.totalSessions += 1;
+    if (rec.status === "PRESENT") {
+      entry.attendedCount += 1;
+    }
+
+    const subCode = String(sess.subjectCode || rec.subjectCode || "").toUpperCase();
+    if (!entry.subjectsMap.has(subCode)) {
+      entry.subjectsMap.set(subCode, {
+        subjectCode: subCode,
+        subjectName: subjectNameMap.get(`${sem}::${subCode}`) || "",
+        attended: 0,
+        total: 0,
+      });
+    }
+    const subStat = entry.subjectsMap.get(subCode);
+    subStat.total += 1;
+    if (rec.status === "PRESENT") {
+      subStat.attended += 1;
+    }
+  }
+
+  const shortageEntries = [];
+  for (const entry of byStudent.values()) {
+    if (entry.totalSessions <= 0) continue;
+    const pct = Number(
+      ((entry.attendedCount / entry.totalSessions) * 100).toFixed(1)
+    );
+    if (pct >= 75) continue;
+
+    const subjectBreakdown = Array.from(entry.subjectsMap.values())
+      .map((s) => ({
+        subjectCode: s.subjectCode,
+        subjectName: s.subjectName,
+        attended: s.attended,
+        total: s.total,
+        percentage: s.total > 0 ? Number(((s.attended / s.total) * 100).toFixed(1)) : 0,
+      }))
+      .sort((a, b) => a.percentage - b.percentage);
+
+    shortageEntries.push({
+      ...entry,
+      absentSessions: entry.totalSessions - entry.attendedCount,
+      attendancePercentage: pct,
+      riskLevel: pct < 65 ? "DETAINED_RISK" : "LOW_ATTENDANCE",
+      subjectBreakdown,
+    });
+  }
+
+  shortageEntries.sort((a, b) =>
+    a.attendancePercentage !== b.attendancePercentage
+      ? a.attendancePercentage - b.attendancePercentage
+      : a.studentId.localeCompare(b.studentId)
+  );
+
+  const studentIds = [...new Set(shortageEntries.map((e) => e.studentId))];
+  const studentLookup = { studentId: { $in: studentIds } };
+  if (cleanDept) studentLookup.department = cleanDept;
+
+  const profiles =
+    studentIds.length > 0
+      ? await Student.find(studentLookup)
+          .select(
+            "_id studentId name department semester division studentEmail parentEmail parentPhone photoUrl faceEnrolled"
+          )
+          .lean()
+      : [];
+
+  const profileMap = new Map(
+    profiles.map((p) => [`${p.department}::${p.semester}::${p.studentId}`, p])
+  );
+
+  const students = shortageEntries.map((entry) => {
+    const profile =
+      profileMap.get(`${entry.department}::${entry.semester}::${entry.studentId}`) ||
+      profiles.find(
+        (p) =>
+          p.studentId === entry.studentId &&
+          Number(p.semester) === Number(entry.semester)
+      );
+
+    return {
+      _id: profile?._id || null,
+      studentId: entry.studentId,
+      name: profile?.name || entry.name,
+      department: profile?.department || entry.department,
+      semester: profile?.semester || entry.semester,
+      division: profile?.division || entry.division || "ALL",
+      subjectCode:
+        cleanScope === "subject" && subjectCode
+          ? String(subjectCode).toUpperCase()
+          : entry.subjectBreakdown[0]?.subjectCode || "",
+      attendedCount: entry.attendedCount,
+      presentSessions: entry.attendedCount,
+      totalSessions: entry.totalSessions,
+      absentSessions: entry.absentSessions,
+      attendancePercentage: entry.attendancePercentage,
+      riskLevel: entry.riskLevel,
+      subjectBreakdown: entry.subjectBreakdown,
+      studentEmail: profile?.studentEmail || "",
+      parentEmail: profile?.parentEmail || "",
+      parentPhone: profile?.parentPhone || "",
+      photoUrl: profile?.photoUrl || "",
+      faceEnrolled: Boolean(profile?.faceEnrolled),
+    };
+  });
+
+  const detainedRiskCount = students.filter(
+    (s) => s.riskLevel === "DETAINED_RISK"
+  ).length;
+  const warningCount = students.length - detainedRiskCount;
+
+  return {
+    threshold: 75,
+    detainedThreshold: 65,
+    scope: cleanScope,
+    completedSessionsCount: completedSessions.length,
+    detainedRiskCount,
+    warningCount,
+    students,
+  };
+}
+
+/**
+ * GET /api/attendance/detention
+ * GET /api/attendance/low-attendance
+ */
+async function getDetentionList(req, res, next) {
+  try {
+    const analytics = await computeDetentionAnalytics({
+      faculty: req.faculty,
+      scope: req.query.scope || "subject",
+      department: req.query.department,
+      semester: req.query.semester,
+      division: req.query.division,
+      subjectCode: req.query.subjectCode,
+    });
+
+    return res.json({
+      threshold: analytics.threshold,
+      detainedThreshold: analytics.detainedThreshold,
+      scope: analytics.scope,
+      completedSessionsCount: analytics.completedSessionsCount,
+      detainedRiskCount: analytics.detainedRiskCount,
+      warningCount: analytics.warningCount,
+      count: analytics.students.length,
+      students: analytics.students,
+    });
+  } catch (err) {
+    return next(err);
+  }
+}
+
 module.exports = {
   dispatchAbsenteeAlertForRecord,
+  computeDetentionAnalytics,
+  getDetentionList,
   getStudentAttendanceHistory,
   grantAttendance,
   overrideAttendance,

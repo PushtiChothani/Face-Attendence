@@ -4,6 +4,8 @@ const {
   listSessions,
   getSessionById,
   getSessionDetails,
+  updateSessionRecord,
+  requestSessionEdit,
   endSession,
   deleteSession,
   scanFrame,
@@ -17,6 +19,8 @@ const router = express.Router();
 router.get("/", listSessions);
 router.post("/start", startSession);
 router.get("/:id", getSessionById);
+router.patch("/:id", updateSessionRecord);
+router.post("/:id/request-edit", requestSessionEdit);
 router.get("/:id/details", getSessionDetails);
 router.post("/:id/scan-frame", scanFrame);
 router.post("/:id/scan-rtsp", scanRtsp);

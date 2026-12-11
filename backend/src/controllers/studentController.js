@@ -5,6 +5,8 @@ const FormData = require("form-data");
 const mongoose = require("mongoose");
 const Student = require("../models/Student");
 const Attendance = require("../models/Attendance");
+const Session = require("../models/Session");
+const Faculty = require("../models/Faculty");
 
 const STUDENT_UPLOADS_DIR = path.join(__dirname, "../../uploads/students");
 
@@ -260,6 +262,7 @@ async function bulkImportStudents(req, res, next) {
       const division = normalizeDivision(row.division);
       const studentEmail = String(row.studentEmail || "").trim().toLowerCase();
       const parentEmail = String(row.parentEmail || "").trim().toLowerCase();
+      const parentPhone = String(row.parentPhone || "").trim();
 
       if (
         !studentId ||
@@ -293,6 +296,7 @@ async function bulkImportStudents(req, res, next) {
               division,
               studentEmail,
               parentEmail,
+              ...(parentPhone ? { parentPhone } : {}),
             },
             $setOnInsert: {
               studentId,
@@ -347,6 +351,7 @@ async function enrollStudent(req, res, next) {
       division,
       studentEmail,
       parentEmail,
+      parentPhone,
     } = req.body || {};
 
     const cleanDept = String(department || req.faculty?.department || "")
@@ -399,6 +404,9 @@ async function enrollStudent(req, res, next) {
         division: cleanDivision,
         studentEmail: String(studentEmail).trim().toLowerCase(),
         parentEmail: String(parentEmail).trim().toLowerCase(),
+        ...(parentPhone !== undefined
+          ? { parentPhone: String(parentPhone || "").trim() }
+          : {}),
         photoUrl,
         faceEnrolled: true,
         embedding: embeddingResult.embedding,
@@ -574,12 +582,202 @@ async function deleteStudent(req, res, next) {
   }
 }
 
+/**
+ * Classify percentage into risk tier consistent with detention engine.
+ */
+function classifyAttendanceStatus(percentage, total) {
+  if (!total || total <= 0) return "NO_DATA";
+  if (percentage < 65) return "DETAINED_RISK";
+  if (percentage < 75) return "LOW_ATTENDANCE";
+  return "SAFE";
+}
+
+/**
+ * GET /api/students/:id/analytics
+ * Returns a student's 360° profile, subject-wise attendance breakdown, and chronological session log.
+ */
+async function getStudentAnalytics(req, res, next) {
+  try {
+    const rawId = String(req.params.id || "").trim();
+    if (!rawId) {
+      return res.status(400).json({ error: "Student identifier is required." });
+    }
+
+    let student = null;
+    if (mongoose.isValidObjectId(rawId)) {
+      student = await Student.findById(rawId).select("-embedding").lean();
+    }
+    if (!student) {
+      const lookupFilter = { studentId: rawId };
+      if (req.query.department) {
+        lookupFilter.department = String(req.query.department).trim().toUpperCase();
+      } else if (req.faculty?.department) {
+        lookupFilter.department = String(req.faculty.department).trim().toUpperCase();
+      }
+      if (req.query.semester) {
+        const sem = parseSemester(req.query.semester);
+        if (sem) lookupFilter.semester = sem;
+      }
+      student = await Student.findOne(lookupFilter).select("-embedding").lean();
+    }
+
+    if (!student) {
+      return res.status(404).json({ error: "Student not found in registry." });
+    }
+
+    const sessionFilter = {
+      department: student.department,
+      semester: student.semester,
+      status: "COMPLETED",
+    };
+
+    const [completedSessions, facDocs] = await Promise.all([
+      Session.find(sessionFilter)
+        .select("_id facultyId subjectCode classroom department semester division startedAt endedAt")
+        .sort({ startedAt: -1 })
+        .lean(),
+      Faculty.find({ department: student.department })
+        .select("universityId fullName subjects")
+        .lean(),
+    ]);
+
+    const facultyNameMap = new Map();
+    const subjectMetaMap = new Map();
+    for (const f of facDocs) {
+      const fId = String(f.universityId || "").toUpperCase();
+      facultyNameMap.set(fId, f.fullName);
+      for (const sub of f.subjects || []) {
+        const key = `${Number(sub.semester)}::${String(sub.subjectCode || "").toUpperCase()}`;
+        if (!subjectMetaMap.has(key)) {
+          subjectMetaMap.set(key, {
+            subjectName: sub.subjectName || "",
+            facultyId: fId,
+            facultyName: f.fullName || fId,
+          });
+        }
+      }
+    }
+
+    const sessionMap = new Map(
+      completedSessions.map((s) => [s._id.toString(), s])
+    );
+
+    const attendanceRecords = completedSessions.length
+      ? await Attendance.find({
+          sessionId: { $in: completedSessions.map((s) => s._id) },
+          studentId: student.studentId,
+        })
+          .select("sessionId subjectCode status framesMatched confidence markedBy createdAt")
+          .lean()
+      : [];
+
+    const subjectStats = new Map();
+    const sessionLog = [];
+    let attendedCount = 0;
+    let totalSessions = 0;
+
+    for (const rec of attendanceRecords) {
+      const sess = sessionMap.get(rec.sessionId.toString());
+      if (!sess) continue;
+
+      const subCode = String(sess.subjectCode || rec.subjectCode || "").toUpperCase();
+      const facId = String(sess.facultyId || "").toUpperCase();
+      const meta = subjectMetaMap.get(`${student.semester}::${subCode}`);
+      const subjectName = meta?.subjectName || "";
+      const facultyName = facultyNameMap.get(facId) || meta?.facultyName || facId;
+
+      totalSessions += 1;
+      if (rec.status === "PRESENT") {
+        attendedCount += 1;
+      }
+
+      if (!subjectStats.has(subCode)) {
+        subjectStats.set(subCode, {
+          subjectCode: subCode,
+          subjectName,
+          facultyId: facId,
+          facultyName,
+          attended: 0,
+          total: 0,
+        });
+      }
+      const stat = subjectStats.get(subCode);
+      stat.total += 1;
+      if (rec.status === "PRESENT") {
+        stat.attended += 1;
+      }
+
+      sessionLog.push({
+        sessionId: sess._id.toString(),
+        subjectCode: subCode,
+        subjectName,
+        facultyId: facId,
+        facultyName,
+        classroom: sess.classroom || "",
+        division: sess.division || student.division || "ALL",
+        date: sess.startedAt || rec.createdAt,
+        endedAt: sess.endedAt || null,
+        status: rec.status,
+        framesMatched: rec.framesMatched || 0,
+        confidence: rec.confidence || 0,
+        markedBy: rec.markedBy || "SYSTEM",
+      });
+    }
+
+    sessionLog.sort((a, b) => new Date(b.date) - new Date(a.date));
+
+    const subjectWise = Array.from(subjectStats.values())
+      .map((s) => {
+        const pct = s.total > 0 ? Number(((s.attended / s.total) * 100).toFixed(1)) : 0;
+        return {
+          ...s,
+          percentage: pct,
+          status: classifyAttendanceStatus(pct, s.total),
+        };
+      })
+      .sort((a, b) => a.subjectCode.localeCompare(b.subjectCode));
+
+    const overallPercentage =
+      totalSessions > 0 ? Number(((attendedCount / totalSessions) * 100).toFixed(1)) : 0;
+
+    return res.json({
+      student: {
+        _id: student._id,
+        studentId: student.studentId,
+        name: student.name,
+        department: student.department,
+        semester: student.semester,
+        division: student.division,
+        studentEmail: student.studentEmail,
+        parentEmail: student.parentEmail,
+        parentPhone: student.parentPhone || "",
+        photoUrl: student.photoUrl || "",
+        faceEnrolled: Boolean(student.faceEnrolled),
+        embeddingsCount: Array.isArray(student.embeddings) ? student.embeddings.length : 0,
+        lastAbsentAlertDate: student.lastAbsentAlertDate || null,
+        createdAt: student.createdAt,
+      },
+      summary: {
+        overallPercentage,
+        attendedCount,
+        totalSessions,
+        riskLevel: classifyAttendanceStatus(overallPercentage, totalSessions),
+      },
+      subjectWise,
+      sessionLog,
+    });
+  } catch (err) {
+    return next(err);
+  }
+}
+
 module.exports = {
   selfVerifyStudent,
   selfEnrollStudent,
   bulkImportStudents,
   enrollStudent,
   listStudents,
+  getStudentAnalytics,
   resetStudentFace,
   deleteStudent,
   buildDivisionFilter,
